@@ -1,0 +1,443 @@
+"""Ping Channel Connect
+
+Team adds a channel ID + owner email -> tool creates a private invite link ->
+owner opens it, signs in with Google and allows read-only access ->
+tool checks the approved channel matches -> team sees the channel's data.
+
+Three entry points, decided by the URL:
+  /?invite=TOKEN          owner landing page
+  /?code=...&state=TOKEN  Google redirect back (owner)
+  /                       team dashboard (password protected)
+"""
+import datetime as dt
+import hmac
+import re
+import smtplib
+import urllib.parse
+from email.message import EmailMessage
+
+import pandas as pd
+import streamlit as st
+from google.auth.exceptions import RefreshError
+from googleapiclient.errors import HttpError
+
+import db
+import google_oauth as go
+import youtube_data as yd
+
+st.set_page_config(page_title="Ping Channel Connect", page_icon="📊", layout="wide")
+
+CFG = st.secrets
+BASE_URL = CFG["APP_BASE_URL"].rstrip("/")
+REDIRECT_URI = BASE_URL + "/"          # register exactly this in Google Cloud Console
+CLIENT_ID = CFG["google"]["client_id"]
+CLIENT_SECRET = CFG["google"]["client_secret"]
+CHANNEL_ID_RE = re.compile(r"^UC[\w-]{22}$")
+
+db.init(CFG["TOKEN_ENCRYPTION_KEY"], CFG.get("DB_PATH", "ping_connect.db"))
+
+
+# ------------------------------------------------------------------ helpers
+def creds_for(row):
+    return go.make_credentials(
+        db.decrypt(row["refresh_token_enc"]), CLIENT_ID, CLIENT_SECRET, row["granted_scopes"].split()
+    )
+
+
+def auth_url_for_invite(inv):
+    row = db.get_channel(inv["channel_id"])
+    return go.build_auth_url(
+        CLIENT_ID, REDIRECT_URI, inv["token"], go.scopes_for(bool(inv["include_revenue"])),
+        login_hint=row["owner_email"] if row else None,
+    )
+
+
+def invite_link(token):
+    return f"{BASE_URL}/?invite={token}"
+
+
+def invite_email(channel_id, link):
+    subject = "Ping Network – please connect your YouTube channel"
+    body = (
+        "Hello,\n\n"
+        f"Ping Network would like read-only access to the statistics of your YouTube channel ({channel_id}) "
+        "so our team can review its performance with you.\n\n"
+        f"Please open this link, sign in with the Google account that owns the channel, and click Allow:\n{link}\n\n"
+        "We can only VIEW analytics. We cannot upload, edit, delete or change anything on your channel. "
+        "You can remove our access at any time from https://myaccount.google.com/permissions\n\n"
+        "The link is valid for 7 days.\n\nRegards,\nPing Network"
+    )
+    return subject, body
+
+
+def smtp_configured():
+    return "smtp" in CFG and CFG["smtp"].get("user")
+
+
+def send_email(to, subject, body):
+    s = CFG["smtp"]
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = f'{s.get("from_name", "Ping Network")} <{s["user"]}>'
+    msg["To"] = to
+    msg.set_content(body)
+    with smtplib.SMTP(s.get("host", "smtp.gmail.com"), int(s.get("port", 587))) as server:
+        server.starttls()
+        server.login(s["user"], s["password"])
+        server.send_message(msg)
+
+
+def fmt_int(v):
+    try:
+        return f"{int(v):,}"
+    except (TypeError, ValueError):
+        return "–"
+
+
+def fmt_secs(v):
+    try:
+        v = int(v)
+        return f"{v // 60}:{v % 60:02d}"
+    except (TypeError, ValueError):
+        return "–"
+
+
+# ------------------------------------------------------------------ owner side
+def owner_page(token):
+    st.title("Connect your YouTube channel to Ping Network")
+    inv = db.get_invite(token)
+    if not db.invite_usable(inv):
+        st.error("This link has expired or has already been used. Please ask your Ping Network contact for a new one.")
+        return
+    include_rev = bool(inv["include_revenue"])
+    st.markdown(
+        f"""
+Ping Network is asking for **read-only** access to channel **`{inv['channel_id']}`**.
+
+**What we will see:** views, watch time, subscribers, top videos, traffic sources, audience countries and age/gender
+{", and estimated revenue" if include_rev else ""}.
+
+**What we can't do:** upload, edit, delete, comment or change any setting on your channel.
+
+**How:** click the button, sign in with the Google account that **owns this channel** (if you have several channels,
+pick this one), tick all the boxes and click **Allow**.
+
+You can remove access any time at [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
+"""
+    )
+    st.link_button("Continue with Google", auth_url_for_invite(inv), type="primary")
+
+
+def handle_callback(qp):
+    st.title("Ping Network · Channel connection")
+    token = qp.get("state", "")
+    inv = db.get_invite(token)
+    if not db.invite_usable(inv):
+        st.error("This link has expired or has already been used. Please ask your Ping Network contact for a new one.")
+        return
+
+    if "error" in qp:
+        st.warning("Access was not granted. If this was a mistake, you can try again.")
+        st.link_button("Try again", auth_url_for_invite(inv))
+        return
+
+    try:
+        tok = go.exchange_code(qp.get("code", ""), CLIENT_ID, CLIENT_SECRET, REDIRECT_URI)
+    except Exception as e:
+        st.error(f"Google sign-in could not be completed ({e}). Please try again.")
+        st.link_button("Try again", auth_url_for_invite(inv))
+        return
+
+    granted = tok.get("scope", "").split()
+    missing = [s for s in go.REQUIRED_SCOPES if s not in granted]
+    if missing or not tok.get("refresh_token"):
+        if tok.get("refresh_token"):
+            go.revoke(tok["refresh_token"])
+        st.error("Some permissions were not ticked. Please try again and tick **all** the boxes on Google's screen.")
+        st.link_button("Try again", auth_url_for_invite(inv))
+        return
+
+    creds = go.make_credentials(tok["refresh_token"], CLIENT_ID, CLIENT_SECRET, granted, tok.get("access_token"))
+    try:
+        channels = yd.my_channels(creds)
+    except HttpError as e:
+        st.error(f"Could not read the channel from YouTube: {e}")
+        return
+
+    expected = inv["channel_id"]
+    match = next((c for c in channels if c["id"] == expected), None)
+    if not match:
+        go.revoke(tok["refresh_token"])   # don't keep access to the wrong channel
+        found = ", ".join(f'{c["snippet"]["title"]} ({c["id"]})' for c in channels) or "no YouTube channel"
+        st.error(
+            f"The account you signed in with gave access to **{found}**, not to channel `{expected}`.\n\n"
+            "Please try again and choose the account / channel that matches."
+        )
+        st.link_button("Try again", auth_url_for_invite(inv))
+        return
+
+    db.mark_connected(
+        expected,
+        match["snippet"]["title"],
+        match["snippet"].get("thumbnails", {}).get("default", {}).get("url"),
+        granted,
+        go.email_from_id_token(tok.get("id_token", "")),
+        db.encrypt(tok["refresh_token"]),
+    )
+    db.use_invite(token)
+    st.success(f"✅ **{match['snippet']['title']}** is now connected to Ping Network. You can close this page.")
+    if go.YTA_MONETARY not in granted and inv["include_revenue"]:
+        st.info("Revenue access was not shared. Ping Network will see views and audience data only.")
+
+
+# ------------------------------------------------------------------ team side
+def team_login():
+    if st.session_state.get("authed"):
+        return True
+    st.title("Ping Channel Connect")
+    pw = st.text_input("Team password", type="password")
+    if pw:
+        if hmac.compare_digest(pw, CFG["TEAM_PASSWORD"]):
+            st.session_state.authed = True
+            st.rerun()
+        else:
+            st.error("Wrong password")
+    return False
+
+
+def add_channel_tab():
+    with st.form("add"):
+        st.subheader("Add a channel")
+        channel_id = st.text_input("Channel ID", placeholder="UCxxxxxxxxxxxxxxxxxxxxxx").strip()
+        owner_email = st.text_input("Channel owner's email").strip()
+        note = st.text_input("Note (optional)", placeholder="e.g. Dr Rajat Gupta pitch")
+        include_rev = st.checkbox("Also ask for revenue data", value=True)
+        submitted = st.form_submit_button("Create invite link", type="primary")
+
+    if submitted:
+        if not CHANNEL_ID_RE.match(channel_id):
+            st.error("Channel ID should start with UC and be 24 characters (YouTube Studio → Settings → Channel → Advanced settings).")
+        elif "@" not in owner_email:
+            st.error("Enter a valid owner email.")
+        else:
+            existing = db.get_channel(channel_id)
+            if existing and existing["status"] == "connected":
+                st.info("This channel is already connected. Open it from the Channels tab.")
+            else:
+                db.upsert_channel(channel_id, owner_email, st.session_state.get("me", ""), note)
+                token = db.create_invite(channel_id, include_rev)
+                st.session_state.last_invite = (channel_id, owner_email, invite_link(token))
+
+    if st.session_state.get("last_invite"):
+        channel_id, owner_email, link = st.session_state.last_invite
+        subject, body = invite_email(channel_id, link)
+        st.success("Invite link created (valid 7 days, single use). Send it to the owner:")
+        st.code(link, language=None)
+        c1, c2 = st.columns(2)
+        mailto = f"mailto:{owner_email}?subject={urllib.parse.quote(subject)}&body={urllib.parse.quote(body)}"
+        c1.link_button("Open in my email app", mailto)
+        if smtp_configured() and c2.button("Send email now"):
+            try:
+                send_email(owner_email, subject, body)
+                st.success(f"Email sent to {owner_email}")
+            except Exception as e:
+                st.error(f"Email failed: {e}")
+
+
+@st.cache_data(ttl=3600, show_spinner="Fetching data from YouTube…")
+def load_all(channel_id, start, end):
+    row = db.get_channel(channel_id)
+    creds = creds_for(row)
+    s, e = start.isoformat(), end.isoformat()
+    out, errors = {}, {}
+
+    def safe(key, fn):
+        try:
+            out[key] = fn()
+        except HttpError as ex:
+            errors[key] = str(ex.reason if hasattr(ex, "reason") else ex)
+            out[key] = pd.DataFrame()
+
+    info = next((c for c in yd.my_channels(creds) if c["id"] == channel_id), None)  # RefreshError surfaces here
+    out["info"] = info
+    safe("totals", lambda: yd.run_report(
+        creds, s, e, "views,estimatedMinutesWatched,averageViewDuration,subscribersGained,subscribersLost,likes,comments,shares"))
+    safe("daily", lambda: yd.run_report(
+        creds, s, e, "views,estimatedMinutesWatched,subscribersGained,subscribersLost", dimensions="day", sort="day"))
+    safe("videos", lambda: yd.run_report(
+        creds, s, e, "views,estimatedMinutesWatched,averageViewDuration,likes,subscribersGained",
+        dimensions="video", sort="-views", max_results=25))
+    safe("traffic", lambda: yd.run_report(
+        creds, s, e, "views,estimatedMinutesWatched", dimensions="insightTrafficSourceType", sort="-views"))
+    safe("geo", lambda: yd.run_report(
+        creds, s, e, "views,estimatedMinutesWatched", dimensions="country", sort="-views", max_results=25))
+    safe("demo", lambda: yd.run_report(creds, s, e, "viewerPercentage", dimensions="ageGroup,gender"))
+
+    if go.YTA_MONETARY in (row["granted_scopes"] or "").split():
+        safe("revenue", lambda: yd.run_report(
+            creds, s, e, "estimatedRevenue,estimatedAdRevenue,cpm,playbackBasedCpm,monetizedPlaybacks"))
+        safe("revenue_daily", lambda: yd.run_report(
+            creds, s, e, "estimatedRevenue", dimensions="day", sort="day"))
+
+    if not out["videos"].empty:
+        titles = yd.video_titles(creds, out["videos"]["video"].tolist())
+        out["videos"].insert(1, "title", out["videos"]["video"].map(titles))
+    return out, errors
+
+
+def dashboard(row):
+    today = dt.date.today()
+    c1, c2 = st.columns([2, 1])
+    rng = c1.date_input(
+        "Date range (YouTube data lags 2–3 days)",
+        (today - dt.timedelta(days=30), today - dt.timedelta(days=3)),
+        max_value=today,
+    )
+    if not isinstance(rng, tuple) or len(rng) != 2:
+        st.info("Pick a start and end date.")
+        return
+    if c2.button("Refresh data"):
+        load_all.clear()
+
+    try:
+        data, errors = load_all(row["channel_id"], rng[0], rng[1])
+    except RefreshError:
+        db.set_status(row["channel_id"], "revoked", "Owner removed access or token expired")
+        st.error("The owner has removed Ping's access (or it expired). Create a new invite link to reconnect.")
+        return
+
+    info = data["info"]
+    if info:
+        stats = info.get("statistics", {})
+        st.markdown(f"### {info['snippet']['title']}")
+        a, b, c = st.columns(3)
+        a.metric("Subscribers (lifetime)", fmt_int(stats.get("subscriberCount")))
+        b.metric("Views (lifetime)", fmt_int(stats.get("viewCount")))
+        c.metric("Videos", fmt_int(stats.get("videoCount")))
+
+    st.markdown(f"#### {rng[0]:%d %b %Y} – {rng[1]:%d %b %Y}")
+    t = data["totals"]
+    if not t.empty:
+        r = t.iloc[0]
+        cols = st.columns(6)
+        cols[0].metric("Views", fmt_int(r["views"]))
+        cols[1].metric("Watch time (hrs)", fmt_int(r["estimatedMinutesWatched"] / 60))
+        cols[2].metric("Avg view duration", fmt_secs(r["averageViewDuration"]))
+        cols[3].metric("Net subscribers", fmt_int(r["subscribersGained"] - r["subscribersLost"]))
+        cols[4].metric("Likes", fmt_int(r["likes"]))
+        cols[5].metric("Shares", fmt_int(r["shares"]))
+
+    rev = data.get("revenue")
+    if rev is not None and not rev.empty:
+        r = rev.iloc[0]
+        cols = st.columns(4)
+        cols[0].metric("Est. revenue (USD)", f"${r['estimatedRevenue']:,.2f}")
+        cols[1].metric("Ad revenue (USD)", f"${r['estimatedAdRevenue']:,.2f}")
+        cols[2].metric("CPM", f"${r['cpm']:,.2f}")
+        cols[3].metric("Playback-based CPM", f"${r['playbackBasedCpm']:,.2f}")
+    elif "revenue" in errors:
+        st.caption(f"Revenue not available: {errors['revenue']}")
+    elif go.YTA_MONETARY not in (row["granted_scopes"] or "").split():
+        st.caption("Revenue not shared by the owner.")
+
+    daily = data["daily"]
+    if not daily.empty:
+        daily = daily.set_index("day")
+        st.markdown("**Daily views**")
+        st.line_chart(daily["views"])
+        st.markdown("**Daily subscribers gained vs lost**")
+        st.bar_chart(daily[["subscribersGained", "subscribersLost"]])
+
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Traffic sources**")
+        st.dataframe(data["traffic"], hide_index=True, width="stretch")
+        st.markdown("**Top countries**")
+        st.dataframe(data["geo"], hide_index=True, width="stretch")
+    with right:
+        st.markdown("**Audience age & gender (% of views)**")
+        demo = data["demo"]
+        if not demo.empty:
+            demo = demo.pivot(index="ageGroup", columns="gender", values="viewerPercentage").fillna(0)
+            st.bar_chart(demo)
+        else:
+            st.caption("Not enough viewers for demographics.")
+
+    st.markdown("**Top 25 videos in this period**")
+    vids = data["videos"]
+    if not vids.empty:
+        vids = vids.copy()
+        vids["link"] = "https://youtu.be/" + vids["video"]
+        st.dataframe(vids, hide_index=True, width="stretch",
+                     column_config={"link": st.column_config.LinkColumn("link")})
+
+    d1, d2 = st.columns(2)
+    d1.download_button("Download daily data (CSV)", data["daily"].to_csv(index=False),
+                       file_name=f"{row['channel_id']}_daily.csv")
+    d2.download_button("Download top videos (CSV)", data["videos"].to_csv(index=False),
+                       file_name=f"{row['channel_id']}_videos.csv")
+    for k, v in errors.items():
+        if k != "revenue":
+            st.caption(f"{k}: {v}")
+
+
+def channels_tab():
+    rows = db.list_channels()
+    if not rows:
+        st.info("No channels yet. Add one in the 'Add channel' tab.")
+        return
+    badge = {"connected": "🟢 Connected", "pending": "🟡 Waiting for owner", "revoked": "🔴 Access removed"}
+    table = pd.DataFrame([{
+        "Channel": r["channel_title"] or r["channel_id"],
+        "Channel ID": r["channel_id"],
+        "Owner email": r["owner_email"],
+        "Status": badge.get(r["status"], r["status"]),
+        "Added by": r["added_by"],
+        "Note": r["note"],
+        "Connected on": (r["connected_at"] or "")[:10],
+    } for r in rows])
+    st.dataframe(table, hide_index=True, width="stretch")
+
+    labels = {f'{r["channel_title"] or r["channel_id"]} — {badge.get(r["status"])}': r["channel_id"] for r in rows}
+    pick = st.selectbox("Open channel", list(labels))
+    row = db.get_channel(labels[pick])
+
+    if row["status"] == "connected":
+        dashboard(row)
+    else:
+        st.warning("The owner has not connected this channel yet." if row["status"] == "pending"
+                   else "Access was removed. Send a new link to reconnect.")
+        if st.button("Create a new invite link"):
+            token = db.create_invite(row["channel_id"])
+            st.code(invite_link(token), language=None)
+
+    with st.expander("Remove this channel"):
+        st.write("Deletes it from the tool and gives up Ping's access.")
+        if st.button("Remove channel", type="secondary"):
+            if row.get("refresh_token_enc"):
+                go.revoke(db.decrypt(row["refresh_token_enc"]))
+            db.delete_channel(row["channel_id"])
+            load_all.clear()
+            st.rerun()
+
+
+def team_app():
+    if not team_login():
+        return
+    st.sidebar.text_input("Your name", key="me", help="Saved as 'Added by' on channels you add")
+    st.title("📊 Ping Channel Connect")
+    tab1, tab2 = st.tabs(["Channels", "Add channel"])
+    with tab1:
+        channels_tab()
+    with tab2:
+        add_channel_tab()
+
+
+# ------------------------------------------------------------------ router
+qp = st.query_params
+if "state" in qp and ("code" in qp or "error" in qp):
+    handle_callback(qp)
+elif "invite" in qp:
+    owner_page(qp["invite"])
+else:
+    team_app()

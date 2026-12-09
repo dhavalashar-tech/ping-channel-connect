@@ -1,0 +1,6 @@
+streamlit>=1.37
+pandas
+requests
+cryptography
+google-auth
+google-api-python-client
