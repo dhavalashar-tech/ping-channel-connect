@@ -12,7 +12,7 @@ import matplotlib.ticker  # noqa: E402
 import pandas as pd  # noqa: E402
 from fpdf import FPDF  # noqa: E402
 
-FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)))
 
 NAVY = (31, 58, 95)
 ACCENT = (228, 87, 46)
