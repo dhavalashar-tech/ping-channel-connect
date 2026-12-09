@@ -22,6 +22,7 @@ from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 
 import db
+import report
 import google_oauth as go
 import youtube_data as yd
 
@@ -285,6 +286,12 @@ def load_all(channel_id, start, end):
     return out, errors
 
 
+@st.cache_data(ttl=3600, show_spinner="Building PDF report…")
+def pdf_for(channel_id, start, end):
+    data, _ = load_all(channel_id, start, end)
+    return report.build_pdf(data, start, end)
+
+
 def dashboard(row):
     today = dt.date.today()
     c1, c2 = st.columns([2, 1])
@@ -298,6 +305,7 @@ def dashboard(row):
         return
     if c2.button("Refresh data"):
         load_all.clear()
+        pdf_for.clear()
 
     try:
         data, errors = load_all(row["channel_id"], rng[0], rng[1])
@@ -307,6 +315,14 @@ def dashboard(row):
         return
 
     info = data["info"]
+    try:
+        pdf_bytes = pdf_for(row["channel_id"], rng[0], rng[1])
+        safe_name = re.sub(r"[^A-Za-z0-9]+", "_", (info or {}).get("snippet", {}).get("title", row["channel_id"]))
+        st.download_button("📄 Download PDF report", pdf_bytes, type="primary", mime="application/pdf",
+                           file_name=f"{safe_name}_Ping_report_{rng[0]:%d%b}-{rng[1]:%d%b%Y}.pdf")
+    except Exception as e:
+        st.caption(f"PDF report unavailable: {e}")
+
     if info:
         stats = info.get("statistics", {})
         st.markdown(f"### {info['snippet']['title']}")
@@ -418,6 +434,7 @@ def channels_tab():
                 go.revoke(db.decrypt(row["refresh_token_enc"]))
             db.delete_channel(row["channel_id"])
             load_all.clear()
+            pdf_for.clear()
             st.rerun()
 
 
