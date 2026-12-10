@@ -12,7 +12,13 @@ import matplotlib.ticker  # noqa: E402
 import pandas as pd  # noqa: E402
 from fpdf import FPDF  # noqa: E402
 
-FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)))
+try:
+    import pycountry  # noqa: E402
+except ImportError:      # names fall back to the short list below
+    pycountry = None
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+FONT_DIR = os.path.join(_HERE, "fonts") if os.path.isdir(os.path.join(_HERE, "fonts")) else _HERE
 
 NAVY = (31, 58, 95)
 ACCENT = (228, 87, 46)
@@ -40,6 +46,16 @@ COUNTRY_NAMES = {
     "SE": "Sweden", "NO": "Norway", "CH": "Switzerland", "BE": "Belgium", "PT": "Portugal", "IL": "Israel",
     "HK": "Hong Kong", "TW": "Taiwan", "FJ": "Fiji", "MU": "Mauritius", "TT": "Trinidad & Tobago", "GY": "Guyana",
 }
+
+
+def _country(code):
+    if code in COUNTRY_NAMES:
+        return COUNTRY_NAMES[code]
+    if pycountry:
+        c = pycountry.countries.get(alpha_2=str(code))
+        if c:
+            return getattr(c, "common_name", None) or c.name
+    return str(code)
 
 
 def _n(v):
@@ -181,7 +197,64 @@ def _chart(daily, column, title, color, money=False):
     return buf
 
 
-def build_pdf(data, start, end, prepared_by="Ping Network"):
+def _bullets(pdf, title, items):
+    if not items:
+        return
+    if pdf.get_y() > 255:
+        pdf.add_page()
+    pdf.set_font("Noto", "B", 9.5)
+    pdf.set_text_color(*NAVY)
+    pdf.cell(0, 6, title, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Noto", size=8.5)
+    pdf.set_text_color(40, 40, 40)
+    for it in items:
+        pdf.set_x(pdf.l_margin + 2)
+        pdf.multi_cell(0, 4.6, "•  " + str(it), new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(0.6)
+    pdf.ln(1.5)
+
+
+def _voice(pdf, v):
+    pdf.add_page()
+    _section(pdf, "Audience Voice: what viewers are saying")
+    st = v.get("stats", {})
+    pdf.set_font("Noto", size=8)
+    pdf.set_text_color(*GREY)
+    pdf.multi_cell(0, 4.5, f"Based on {st.get('comments_read', 0):,} of the most relevant comments across "
+                           f"{st.get('videos', 0)} top videos in this period. The channel replied to "
+                           f"{st.get('reply_rate', 0)}% of them. {v.get('languages', '')}",
+                   new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(2)
+    pdf.set_font("Noto", size=9.5)
+    pdf.set_text_color(30, 30, 30)
+    pdf.multi_cell(0, 5.2, v.get("summary", ""), new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(3)
+    sent = v.get("sentiment", {})
+    _tiles(pdf, [("Positive", f"{sent.get('positive', 0)}%"), ("Neutral", f"{sent.get('neutral', 0)}%"),
+                 ("Negative", f"{sent.get('negative', 0)}%")], per_row=3)
+
+    themes = v.get("themes", [])
+    if themes:
+        pdf.ln(2)
+        full = pdf.w - pdf.l_margin - pdf.r_margin
+        _table(pdf, ["Theme", "Share", "What people say"],
+               [(t.get("theme", ""), f"{t.get('share_pct', '')}%", t.get("summary", "")) for t in themes],
+               [full * .26, full * .1, full * .64], ["L", "R", "L"])
+        pdf.ln(3)
+    _bullets(pdf, "Questions viewers ask", v.get("questions", []))
+    _bullets(pdf, "Videos viewers are asking for", v.get("content_requests", []))
+    _bullets(pdf, "Complaints", v.get("complaints", []))
+    _bullets(pdf, "Brand signals (products, interests, buying intent)", v.get("brand_signals", []))
+    _bullets(pdf, "Unanswered comments worth replying to",
+             [f"\u201c{u.get('comment', '')}\u201d ({u.get('likes', 0)} likes). {u.get('why', '')}"
+              for u in v.get("unanswered_highlights", [])])
+    pdf.set_font("Noto", size=7.5)
+    pdf.set_text_color(*GREY)
+    pdf.multi_cell(0, 4, "Comment analysis is AI-generated from a sample of top comments and quotes are translated "
+                         "into English; treat percentages as approximate.", new_x="LMARGIN", new_y="NEXT")
+
+
+def build_pdf(data, start, end, prepared_by="Ping Network", voice=None):
     pdf = _setup()
     info = data.get("info") or {}
     title = info.get("snippet", {}).get("title", "YouTube channel")
@@ -275,7 +348,7 @@ def build_pdf(data, start, end, prepared_by="Ping Network"):
     if geo is not None and not geo.empty:
         _section(pdf, "Top countries")
         total = geo["views"].sum() or 1
-        rows = [(COUNTRY_NAMES.get(c, c), _n(v), f"{v / total:.1%}", _n(m / 60))
+        rows = [(_country(c), _n(v), f"{v / total:.1%}", _n(m / 60))
                 for c, v, m in zip(geo["country"], geo["views"], geo["estimatedMinutesWatched"])][:10]
         _table(pdf, ["Country", "Views", "Share of top 25", "Watch hours"], rows,
                [full * .5, full * .18, full * .14, full * .18], ["L", "R", "R", "R"])
@@ -311,4 +384,6 @@ def build_pdf(data, start, end, prepared_by="Ping Network"):
     pdf.set_text_color(*GREY)
     pdf.multi_cell(0, 4, "Source: YouTube Analytics API. Figures are YouTube's estimates for the period shown and "
                          "may differ slightly from YouTube Studio due to data processing delays (usually 2–3 days).")
+    if voice:
+        _voice(pdf, voice)
     return bytes(pdf.output())

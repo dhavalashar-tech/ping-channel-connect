@@ -23,6 +23,7 @@ from googleapiclient.errors import HttpError
 
 import db
 import report
+import voice
 import google_oauth as go
 import youtube_data as yd
 
@@ -287,9 +288,100 @@ def load_all(channel_id, start, end):
 
 
 @st.cache_data(ttl=3600, show_spinner="Building PDF report…")
-def pdf_for(channel_id, start, end):
+@st.cache_data(ttl=86400, show_spinner="Reading comments and asking AI… (about 30–60 seconds)")
+def voice_for(channel_id, start, end):
     data, _ = load_all(channel_id, start, end)
-    return report.build_pdf(data, start, end)
+    vids = data["videos"]
+    if vids.empty:
+        raise ValueError("No videos had views in this period, so there are no comments to read.")
+    top = vids.head(10)
+    titles = dict(zip(top["video"], top["title"] if "title" in top else top["video"]))
+    creds = creds_for(db.get_channel(channel_id))
+    comments, skipped = voice.fetch_comments(creds, channel_id, top["video"].tolist(), titles)
+    title = (data["info"] or {}).get("snippet", {}).get("title", channel_id)
+    result = voice.analyse(comments, title, CFG["ANTHROPIC_API_KEY"], CFG.get("ANTHROPIC_MODEL"))
+    result["stats"]["skipped_videos"] = skipped
+    return result
+
+
+def voice_key(channel_id, start, end):
+    return f"voice::{channel_id}::{start}::{end}"
+
+
+@st.cache_data(ttl=3600, show_spinner="Building PDF report…")
+def pdf_for(channel_id, start, end, with_voice=False):
+    data, _ = load_all(channel_id, start, end)
+    v = None
+    if with_voice:
+        try:
+            v = voice_for(channel_id, start, end)
+        except Exception:
+            v = None
+    return report.build_pdf(data, start, end, voice=v)
+
+
+def md(text):
+    """Show viewer-written text safely in markdown."""
+    return re.sub(r"([\\`*_{}\[\]()#+\-!|>~<])", r"\\\1", str(text))
+
+
+def voice_section(row, rng):
+    st.divider()
+    st.subheader("🗣️ Audience Voice — what viewers are saying")
+    vkey = voice_key(row["channel_id"], rng[0], rng[1])
+    if "ANTHROPIC_API_KEY" not in CFG:
+        st.info("To switch this on, add ANTHROPIC_API_KEY to the app's Secrets "
+                "(the same Claude API key Ping Audience Voice uses).")
+        return
+    if not st.session_state.get(vkey):
+        st.caption("Reads the most relevant comments on this period's top 10 videos and sums them up with AI: "
+                   "themes, questions, requests, complaints, brand signals and comments worth replying to. "
+                   "Takes about a minute; the result is then added to the PDF report too.")
+        st.button("Analyse comments", on_click=lambda: st.session_state.__setitem__(vkey, True))
+        return
+    try:
+        v = voice_for(row["channel_id"], rng[0], rng[1])
+    except Exception as e:
+        st.session_state[vkey] = False
+        st.error(f"Couldn't analyse comments: {e}")
+        return
+
+    s = v.get("stats", {})
+    st.caption(f"Based on {s.get('comments_read', 0):,} top comments across {s.get('videos', 0)} videos · "
+               f"channel replied to {s.get('reply_rate', 0)}% of them · {v.get('languages', '')}")
+    st.markdown(md(v.get("summary", "")))
+    sent = v.get("sentiment", {})
+    a, b, c = st.columns(3)
+    a.metric("😊 Positive", f"{sent.get('positive', 0)}%")
+    b.metric("😐 Neutral", f"{sent.get('neutral', 0)}%")
+    c.metric("😞 Negative", f"{sent.get('negative', 0)}%")
+
+    if v.get("themes"):
+        st.markdown("**What the comments are about**")
+        st.dataframe(pd.DataFrame([{
+            "Theme": t.get("theme"), "Share": f"{t.get('share_pct', '')}%",
+            "What people say": t.get("summary"), "Example": t.get("example")} for t in v["themes"]]),
+            hide_index=True, width="stretch")
+
+    def bullets(col, title, items):
+        col.markdown(f"**{title}**")
+        col.markdown("\n".join(f"- {md(x)}" for x in items) if items else "_None found_")
+
+    l, r = st.columns(2)
+    bullets(l, "❓ Questions viewers ask", v.get("questions", []))
+    bullets(r, "🎬 Videos viewers are asking for", v.get("content_requests", []))
+    l, r = st.columns(2)
+    bullets(l, "⚠️ Complaints", v.get("complaints", []))
+    bullets(r, "🛍️ Brand signals (for pitches)", v.get("brand_signals", []))
+
+    if v.get("unanswered_highlights"):
+        st.markdown("**💬 Unanswered comments worth replying to**")
+        for u in v["unanswered_highlights"]:
+            st.markdown(f"- “{md(u.get('comment', ''))}” — {u.get('likes', 0)} likes  \n  _{md(u.get('why', ''))}_")
+    if st.button("Re-run analysis"):
+        voice_for.clear()
+        pdf_for.clear()
+        st.rerun()
 
 
 def dashboard(row):
@@ -306,6 +398,7 @@ def dashboard(row):
     if c2.button("Refresh data"):
         load_all.clear()
         pdf_for.clear()
+        voice_for.clear()
 
     try:
         data, errors = load_all(row["channel_id"], rng[0], rng[1])
@@ -316,7 +409,8 @@ def dashboard(row):
 
     info = data["info"]
     try:
-        pdf_bytes = pdf_for(row["channel_id"], rng[0], rng[1])
+        pdf_bytes = pdf_for(row["channel_id"], rng[0], rng[1],
+                            bool(st.session_state.get(voice_key(row["channel_id"], rng[0], rng[1]))))
         safe_name = re.sub(r"[^A-Za-z0-9]+", "_", (info or {}).get("snippet", {}).get("title", row["channel_id"]))
         st.download_button("📄 Download PDF report", pdf_bytes, type="primary", mime="application/pdf",
                            file_name=f"{safe_name}_Ping_report_{rng[0]:%d%b}-{rng[1]:%d%b%Y}.pdf")
@@ -395,6 +489,8 @@ def dashboard(row):
     for k, v in errors.items():
         if k != "revenue":
             st.caption(f"{k}: {v}")
+
+    voice_section(row, rng)
 
 
 def channels_tab():
