@@ -268,7 +268,9 @@ def load_all(channel_id, start, end):
         creds, s, e, "views,estimatedMinutesWatched,subscribersGained,subscribersLost", dimensions="day", sort="day"))
     safe("videos", lambda: yd.run_report(
         creds, s, e, "views,estimatedMinutesWatched,averageViewDuration,likes,subscribersGained",
-        dimensions="video", sort="-views", max_results=25))
+        dimensions="video", sort="-views", max_results=50))
+    safe("formats", lambda: yd.run_report(
+        creds, s, e, "views,estimatedMinutesWatched", dimensions="creatorContentType", sort="-views"))
     safe("traffic", lambda: yd.run_report(
         creds, s, e, "views,estimatedMinutesWatched", dimensions="insightTrafficSourceType", sort="-views"))
     safe("geo", lambda: yd.run_report(
@@ -282,8 +284,10 @@ def load_all(channel_id, start, end):
             creds, s, e, "estimatedRevenue", dimensions="day", sort="day"))
 
     if not out["videos"].empty:
-        titles = yd.video_titles(creds, out["videos"]["video"].tolist())
-        out["videos"].insert(1, "title", out["videos"]["video"].map(titles))
+        det = yd.video_details(creds, out["videos"]["video"].tolist())
+        out["videos"].insert(1, "title", out["videos"]["video"].map(lambda v: det.get(v, {}).get("title", v)))
+        out["videos"].insert(2, "format", out["videos"]["video"].map(lambda v: yd.video_format(det.get(v))))
+        out["videos"].insert(3, "length", out["videos"]["video"].map(lambda v: det.get(v, {}).get("seconds")))
     return out, errors
 
 
@@ -391,6 +395,48 @@ def voice_section(row, rng):
         st.rerun()
 
 
+FORMAT_LABELS = {"SHORTS": "Shorts", "VIDEO_ON_DEMAND": "Videos", "LIVE_STREAM": "Live streams",
+                 "STORY": "Stories", "UNSPECIFIED": "Other"}
+
+
+def video_table(df):
+    t = pd.DataFrame({
+        "Video": df["title"],
+        "Views": df["views"],
+        "Watch hrs": (df["estimatedMinutesWatched"] / 60).round(0).astype(int),
+        "Avg view": df["averageViewDuration"].map(fmt_secs),
+        "Length": df["length"].map(fmt_secs),
+        "Likes": df["likes"],
+        "Subs +": df["subscribersGained"],
+        "Link": "https://youtu.be/" + df["video"],
+    })
+    st.dataframe(t, hide_index=True, width="stretch",
+                 column_config={"Link": st.column_config.LinkColumn("Link", display_text="Open"),
+                                "Views": st.column_config.NumberColumn(format="localized")})
+
+
+def formats_section(data):
+    st.markdown("**Shorts vs long-form**")
+    fm = data.get("formats")
+    if fm is not None and not fm.empty:
+        total = fm["views"].sum() or 1
+        cols = st.columns(len(fm))
+        for col, (_, r) in zip(cols, fm.iterrows()):
+            col.metric(f"{FORMAT_LABELS.get(r.iloc[0], str(r.iloc[0]).title())} views",
+                       fmt_int(r["views"]), f"{r['views'] / total:.0%} of all views", delta_color="off")
+    vids = data["videos"]
+    if vids.empty:
+        return
+    shorts = vids[vids["format"] == "Short"]
+    longs = vids[vids["format"].isin(["Long-form", "Live", "Unknown"])]
+    t1, t2 = st.tabs([f"📱 Top Shorts ({len(shorts)})", f"🎬 Top long-form videos ({len(longs)})"])
+    with t1:
+        video_table(shorts.head(25)) if not shorts.empty else st.caption("No Shorts among the top 50 videos.")
+    with t2:
+        video_table(longs.head(25)) if not longs.empty else st.caption("No long-form videos among the top 50.")
+    st.caption("From the channel's 50 most-viewed videos in this period. Shorts = videos up to 3 minutes long.")
+
+
 def dashboard(row):
     today = dt.date.today()
     c1, c2 = st.columns([2, 1])
@@ -480,13 +526,7 @@ def dashboard(row):
         else:
             st.caption("Not enough viewers for demographics.")
 
-    st.markdown("**Top 25 videos in this period**")
-    vids = data["videos"]
-    if not vids.empty:
-        vids = vids.copy()
-        vids["link"] = "https://youtu.be/" + vids["video"]
-        st.dataframe(vids, hide_index=True, width="stretch",
-                     column_config={"link": st.column_config.LinkColumn("link")})
+    formats_section(data)
 
     d1, d2 = st.columns(2)
     d1.download_button("Download daily data (CSV)", data["daily"].to_csv(index=False),
@@ -494,7 +534,7 @@ def dashboard(row):
     d2.download_button("Download top videos (CSV)", data["videos"].to_csv(index=False),
                        file_name=f"{row['channel_id']}_videos.csv")
     for k, v in errors.items():
-        if k != "revenue":
+        if k not in ("revenue", "formats"):
             st.caption(f"{k}: {v}")
 
     voice_section(row, rng)

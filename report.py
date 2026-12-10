@@ -368,16 +368,35 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None):
         _table(pdf, ["Age group"] + [labels[g] for g in genders] + ["Total"], rows,
                [full / n] * n, ["L"] + ["R"] * (n - 1))
 
-    # ---- top videos
+    # ---- shorts vs long-form
+    fm = data.get("formats")
+    if fm is not None and not fm.empty:
+        _section(pdf, "Shorts vs long-form (share of views)")
+        names = {"SHORTS": "Shorts", "VIDEO_ON_DEMAND": "Videos", "LIVE_STREAM": "Live streams",
+                 "STORY": "Stories", "UNSPECIFIED": "Other"}
+        total = fm["views"].sum() or 1
+        _tiles(pdf, [(f"{names.get(r.iloc[0], str(r.iloc[0]).title())} views",
+                      f"{_n(r['views'])}  ({r['views'] / total:.0%})") for _, r in fm.head(4).iterrows()],
+               per_row=min(4, len(fm)))
+
     vids = data.get("videos")
     if vids is not None and not vids.empty:
-        _section(pdf, "Top videos in this period")
-        rows = [(i + 1, r.get("title") or r["video"], _n(r["views"]), _n(r["estimatedMinutesWatched"] / 60),
-                 _dur(r["averageViewDuration"]), _n(r["likes"]), _n(r["subscribersGained"]))
-                for i, (_, r) in enumerate(vids.head(15).iterrows())]
-        _table(pdf, ["#", "Video", "Views", "Watch hrs", "Avg dur", "Likes", "Subs +"], rows,
-               [full * .05, full * .45, full * .11, full * .11, full * .09, full * .09, full * .10],
-               ["L", "L", "R", "R", "R", "R", "R"])
+        fmt = vids["format"] if "format" in vids else pd.Series(["Long-form"] * len(vids), index=vids.index)
+        groups = [("Top Shorts in this period", vids[fmt == "Short"]),
+                  ("Top long-form videos in this period", vids[fmt != "Short"])]
+        for title_, df in groups:
+            if df.empty:
+                continue
+            _section(pdf, title_)
+            rows = [(i + 1, r.get("title") or r["video"], _n(r["views"]), _n(r["estimatedMinutesWatched"] / 60),
+                     _dur(r["averageViewDuration"]), _dur(r.get("length")), _n(r["likes"]), _n(r["subscribersGained"]))
+                    for i, (_, r) in enumerate(df.head(10).iterrows())]
+            _table(pdf, ["#", "Video", "Views", "Watch hrs", "Avg view", "Length", "Likes", "Subs +"], rows,
+                   [full * .05, full * .39, full * .11, full * .1, full * .08, full * .08, full * .09, full * .1],
+                   ["L", "L", "R", "R", "R", "R", "R", "R"])
+        pdf.set_font("Noto", size=7.5)
+        pdf.set_text_color(*GREY)
+        pdf.cell(0, 5, "Shorts = videos up to 3 minutes long.", new_x="LMARGIN", new_y="NEXT")
 
     pdf.ln(5)
     pdf.set_font("Noto", size=7.5)

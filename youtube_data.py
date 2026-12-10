@@ -1,4 +1,6 @@
 """YouTube Data API v3 + YouTube Analytics API v2 calls."""
+import re
+
 import pandas as pd
 from googleapiclient.discovery import build
 
@@ -40,3 +42,39 @@ def video_titles(creds, video_ids):
         for v in resp.get("items", []):
             titles[v["id"]] = v["snippet"]["title"]
     return titles
+
+
+SHORTS_MAX_SECONDS = 180   # YouTube Shorts can be up to 3 minutes
+
+
+def _seconds(iso):
+    m = re.match(r"P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", iso or "")
+    if not m:
+        return None
+    d, h, mi, se = (int(x or 0) for x in m.groups())
+    return d * 86400 + h * 3600 + mi * 60 + se
+
+
+def video_details(creds, video_ids):
+    """{video_id: {"title", "seconds", "live"}} for up to any number of ids."""
+    out = {}
+    ids = list(video_ids)
+    for i in range(0, len(ids), 50):
+        resp = _yt(creds).videos().list(part="snippet,contentDetails,liveStreamingDetails",
+                                        id=",".join(ids[i:i + 50])).execute()
+        for v in resp.get("items", []):
+            out[v["id"]] = {"title": v["snippet"]["title"],
+                            "seconds": _seconds(v.get("contentDetails", {}).get("duration")),
+                            "live": "liveStreamingDetails" in v}
+    return out
+
+
+def video_format(detail):
+    if not detail:
+        return "Unknown"
+    if detail.get("live"):
+        return "Live"
+    secs = detail.get("seconds")
+    if secs is not None and secs <= SHORTS_MAX_SECONDS:
+        return "Short"
+    return "Long-form"
