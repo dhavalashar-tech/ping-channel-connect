@@ -18,35 +18,68 @@ DEFAULT_MODEL = "claude-sonnet-5-5"
 MAX_PROMPT_CHARS = 60000
 
 
+def _reason(err):
+    try:
+        return json.loads(err.content.decode())["error"]["errors"][0]["reason"]
+    except Exception:
+        return f"HTTP {getattr(err.resp, 'status', '?')}"
+
+
+def _to_comment(it, channel_id, titles):
+    top = it["snippet"]["topLevelComment"]["snippet"]
+    if top.get("authorChannelId", {}).get("value") == channel_id:
+        return None                              # skip the channel's own comments
+    replies = it.get("replies", {}).get("comments", [])
+    vid = it["snippet"].get("videoId") or top.get("videoId", "")
+    return {
+        "video": vid,
+        "video_title": titles.get(vid, vid or "channel"),
+        "text": " ".join(top.get("textDisplay", "").split())[:500],
+        "likes": int(top.get("likeCount", 0)),
+        "reply_count": int(it["snippet"].get("totalReplyCount", 0)),
+        "owner_replied": any(r["snippet"].get("authorChannelId", {}).get("value") == channel_id
+                             for r in replies),
+        "date": top.get("publishedAt", "")[:10],
+    }
+
+
 def fetch_comments(creds, channel_id, video_ids, titles=None, per_video=100):
-    """Top-level comments sorted by relevance, with an 'owner replied' flag."""
+    """Most relevant comments on the given videos, with an 'owner replied' flag.
+
+    If none of those videos has comments, falls back to the channel's most recent
+    comments across all its videos. Returns (comments, problems) where problems
+    counts why videos were skipped, e.g. {"commentsDisabled": 10}.
+    """
     yt = yd._yt(creds)
     titles = titles or {}
-    out, skipped = [], 0
+    out, problems = [], {}
     for vid in video_ids:
         try:
             resp = yt.commentThreads().list(
                 part="snippet,replies", videoId=vid, order="relevance",
                 maxResults=per_video, textFormat="plainText").execute()
-        except HttpError:          # comments turned off, made-for-kids, etc.
-            skipped += 1
+        except HttpError as e:
+            r = _reason(e)
+            problems[r] = problems.get(r, 0) + 1
             continue
-        for it in resp.get("items", []):
-            top = it["snippet"]["topLevelComment"]["snippet"]
-            if top.get("authorChannelId", {}).get("value") == channel_id:
-                continue                        # skip the channel's own comments
-            replies = it.get("replies", {}).get("comments", [])
-            out.append({
-                "video": vid,
-                "video_title": titles.get(vid, vid),
-                "text": " ".join(top.get("textDisplay", "").split())[:500],
-                "likes": int(top.get("likeCount", 0)),
-                "reply_count": int(it["snippet"].get("totalReplyCount", 0)),
-                "owner_replied": any(r["snippet"].get("authorChannelId", {}).get("value") == channel_id
-                                     for r in replies),
-                "date": top.get("publishedAt", "")[:10],
-            })
-    return out, skipped
+        out += [c for c in (_to_comment(it, channel_id, titles) for it in resp.get("items", [])) if c]
+
+    if not out:   # fallback: latest comments across the whole channel
+        token = None
+        for _ in range(3):
+            try:
+                resp = yt.commentThreads().list(
+                    part="snippet,replies", allThreadsRelatedToChannelId=channel_id,
+                    maxResults=100, textFormat="plainText", pageToken=token).execute()
+            except HttpError as e:
+                r = "channel-wide: " + _reason(e)
+                problems[r] = problems.get(r, 0) + 1
+                break
+            out += [c for c in (_to_comment(it, channel_id, titles) for it in resp.get("items", [])) if c]
+            token = resp.get("nextPageToken")
+            if not token:
+                break
+    return out, problems
 
 
 def _build_prompt(channel_title, comments):
@@ -101,7 +134,7 @@ def _parse(text):
 
 def analyse(comments, channel_title, api_key, model=None):
     if not comments:
-        raise ValueError("No comments found on these videos (comments may be turned off).")
+        raise ValueError("No viewer comments found on this channel's videos.")
     resp = requests.post(
         API_URL,
         headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},

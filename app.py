@@ -297,10 +297,17 @@ def voice_for(channel_id, start, end):
     top = vids.head(10)
     titles = dict(zip(top["video"], top["title"] if "title" in top else top["video"]))
     creds = creds_for(db.get_channel(channel_id))
-    comments, skipped = voice.fetch_comments(creds, channel_id, top["video"].tolist(), titles)
+    comments, problems = voice.fetch_comments(creds, channel_id, top["video"].tolist(), titles)
+    if not comments:
+        why = {"commentsDisabled": "comments are turned off (often because videos are set as Made for Kids)",
+               "forbidden": "YouTube refused access to the comments",
+               "quotaExceeded": "today's YouTube API limit is used up"}
+        detail = "; ".join(f"{n} video(s): {why.get(r, r)}" for r, n in problems.items()) or \
+            "the videos simply have no viewer comments yet"
+        raise ValueError(f"No viewer comments to read. Reason: {detail}.")
     title = (data["info"] or {}).get("snippet", {}).get("title", channel_id)
     result = voice.analyse(comments, title, CFG["ANTHROPIC_API_KEY"], CFG.get("ANTHROPIC_MODEL"))
-    result["stats"]["skipped_videos"] = skipped
+    result["stats"]["skipped_videos"] = sum(problems.values())
     return result
 
 
