@@ -214,9 +214,9 @@ def _bullets(pdf, title, items):
     pdf.ln(1.5)
 
 
-def _voice(pdf, v):
+def _voice(pdf, v, label=""):
     pdf.add_page()
-    _section(pdf, "Audience Voice: what viewers are saying")
+    _section(pdf, "Audience Voice: what viewers are saying" + (f" ({label})" if label else ""))
     st = v.get("stats", {})
     pdf.set_font("Noto", size=8)
     pdf.set_text_color(*GREY)
@@ -404,5 +404,9 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None):
     pdf.multi_cell(0, 4, "Source: YouTube Analytics API. Figures are YouTube's estimates for the period shown and "
                          "may differ slightly from YouTube Studio due to data processing delays (usually 2–3 days).")
     if voice:
-        _voice(pdf, voice)
+        if "summary" in voice:            # a single analysis
+            _voice(pdf, voice)
+        else:                             # {"Shorts": ..., "Long-form videos": ...}
+            for label, v in voice.items():
+                _voice(pdf, v, label)
     return bytes(pdf.output())

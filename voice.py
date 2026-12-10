@@ -43,7 +43,7 @@ def _to_comment(it, channel_id, titles):
     }
 
 
-def fetch_comments(creds, channel_id, video_ids, titles=None, per_video=100):
+def fetch_comments(creds, channel_id, video_ids, titles=None, per_video=100, allowed_ids=None):
     """Most relevant comments on the given videos, with an 'owner replied' flag.
 
     If none of those videos has comments, falls back to the channel's most recent
@@ -75,7 +75,8 @@ def fetch_comments(creds, channel_id, video_ids, titles=None, per_video=100):
                 r = "channel-wide: " + _reason(e)
                 problems[r] = problems.get(r, 0) + 1
                 break
-            out += [c for c in (_to_comment(it, channel_id, titles) for it in resp.get("items", [])) if c]
+            out += [c for c in (_to_comment(it, channel_id, titles) for it in resp.get("items", []))
+                    if c and (allowed_ids is None or c["video"] in allowed_ids)]
             token = resp.get("nextPageToken")
             if not token:
                 break

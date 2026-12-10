@@ -291,28 +291,48 @@ def load_all(channel_id, start, end):
     return out, errors
 
 
-@st.cache_data(ttl=3600, show_spinner="Building PDF report…")
+VOICE_GROUPS = [("Short", "📱 Shorts"), ("Long-form", "🎬 Long-form videos")]
+
+
 @st.cache_data(ttl=86400, show_spinner="Reading comments and asking AI… (about 30–60 seconds)")
-def voice_for(channel_id, start, end):
+def voice_for(channel_id, start, end, fmt="All"):
     data, _ = load_all(channel_id, start, end)
     vids = data["videos"]
+    label = {"Short": "Shorts", "Long-form": "long-form videos"}.get(fmt, "videos")
+    if fmt != "All" and "format" in vids:
+        vids = vids[vids["format"] == "Short"] if fmt == "Short" else vids[vids["format"] != "Short"]
     if vids.empty:
-        raise ValueError("No videos had views in this period, so there are no comments to read.")
+        raise ValueError(f"No {label} had views in this period, so there are no comments to read.")
     top = vids.head(10)
-    titles = dict(zip(top["video"], top["title"] if "title" in top else top["video"]))
+    titles = dict(zip(vids["video"], vids["title"] if "title" in vids else vids["video"]))
     creds = creds_for(db.get_channel(channel_id))
-    comments, problems = voice.fetch_comments(creds, channel_id, top["video"].tolist(), titles)
+    comments, problems = voice.fetch_comments(creds, channel_id, top["video"].tolist(), titles,
+                                              allowed_ids=set(vids["video"]))
     if not comments:
-        why = {"commentsDisabled": "comments are turned off (often because videos are set as Made for Kids)",
+        why = {"commentsDisabled": "comments are turned off on those videos",
+               "channel-wide: commentsDisabled": "comments are turned off channel-wide",
                "forbidden": "YouTube refused access to the comments",
-               "quotaExceeded": "today's YouTube API limit is used up"}
-        detail = "; ".join(f"{n} video(s): {why.get(r, r)}" for r, n in problems.items()) or \
-            "the videos simply have no viewer comments yet"
-        raise ValueError(f"No viewer comments to read. Reason: {detail}.")
+               "insufficientPermissions": "the owner's approval doesn't cover comments — reconnect the channel",
+               "quotaExceeded": "today's YouTube API limit for this Google project is used up (resets at 1:30 pm IST)"}
+        detail = "; ".join(f"{n}× {why.get(r, r)}" for r, n in problems.items()) or \
+            f"the top {label} have no viewer comments yet"
+        raise ValueError(f"No viewer comments to read on {label}. Reason: {detail}.")
     title = (data["info"] or {}).get("snippet", {}).get("title", channel_id)
-    result = voice.analyse(comments, title, CFG["ANTHROPIC_API_KEY"], CFG.get("ANTHROPIC_MODEL"))
+    ctx = f"{title} — {label} only" if fmt != "All" else title
+    result = voice.analyse(comments, ctx, CFG["ANTHROPIC_API_KEY"], CFG.get("ANTHROPIC_MODEL"))
     result["stats"]["skipped_videos"] = sum(problems.values())
     return result
+
+
+def voices_for(channel_id, start, end):
+    """{'Shorts': result, 'Long-form videos': result}, skipping formats that fail."""
+    out = {}
+    for fmt, label in VOICE_GROUPS:
+        try:
+            out[label.split(" ", 1)[1]] = voice_for(channel_id, start, end, fmt)
+        except Exception:
+            pass
+    return out
 
 
 def voice_key(channel_id, start, end):
@@ -322,13 +342,8 @@ def voice_key(channel_id, start, end):
 @st.cache_data(ttl=3600, show_spinner="Building PDF report…")
 def pdf_for(channel_id, start, end, with_voice=False):
     data, _ = load_all(channel_id, start, end)
-    v = None
-    if with_voice:
-        try:
-            v = voice_for(channel_id, start, end)
-        except Exception:
-            v = None
-    return report.build_pdf(data, start, end, voice=v)
+    v = voices_for(channel_id, start, end) if with_voice else None
+    return report.build_pdf(data, start, end, voice=v or None)
 
 
 def md(text):
@@ -336,27 +351,7 @@ def md(text):
     return re.sub(r"([\\`*_{}\[\]()#+\-!|>~<])", r"\\\1", str(text))
 
 
-def voice_section(row, rng):
-    st.divider()
-    st.subheader("🗣️ Audience Voice — what viewers are saying")
-    vkey = voice_key(row["channel_id"], rng[0], rng[1])
-    if "ANTHROPIC_API_KEY" not in CFG:
-        st.info("To switch this on, add ANTHROPIC_API_KEY to the app's Secrets "
-                "(the same Claude API key Ping Audience Voice uses).")
-        return
-    if not st.session_state.get(vkey):
-        st.caption("Reads the most relevant comments on this period's top 10 videos and sums them up with AI: "
-                   "themes, questions, requests, complaints, brand signals and comments worth replying to. "
-                   "Takes about a minute; the result is then added to the PDF report too.")
-        st.button("Analyse comments", on_click=lambda: st.session_state.__setitem__(vkey, True))
-        return
-    try:
-        v = voice_for(row["channel_id"], rng[0], rng[1])
-    except Exception as e:
-        st.session_state[vkey] = False
-        st.error(f"Couldn't analyse comments: {e}")
-        return
-
+def render_voice(v):
     s = v.get("stats", {})
     st.caption(f"Based on {s.get('comments_read', 0):,} top comments across {s.get('videos', 0)} videos · "
                f"channel replied to {s.get('reply_rate', 0)}% of them · {v.get('languages', '')}")
@@ -366,7 +361,6 @@ def voice_section(row, rng):
     a.metric("😊 Positive", f"{sent.get('positive', 0)}%")
     b.metric("😐 Neutral", f"{sent.get('neutral', 0)}%")
     c.metric("😞 Negative", f"{sent.get('negative', 0)}%")
-
     if v.get("themes"):
         st.markdown("**What the comments are about**")
         st.dataframe(pd.DataFrame([{
@@ -384,11 +378,33 @@ def voice_section(row, rng):
     l, r = st.columns(2)
     bullets(l, "⚠️ Complaints", v.get("complaints", []))
     bullets(r, "🛍️ Brand signals (for pitches)", v.get("brand_signals", []))
-
     if v.get("unanswered_highlights"):
         st.markdown("**💬 Unanswered comments worth replying to**")
         for u in v["unanswered_highlights"]:
             st.markdown(f"- “{md(u.get('comment', ''))}” — {u.get('likes', 0)} likes  \n  _{md(u.get('why', ''))}_")
+
+
+def voice_section(row, rng):
+    st.divider()
+    st.subheader("🗣️ Audience Voice — what viewers are saying")
+    vkey = voice_key(row["channel_id"], rng[0], rng[1])
+    if "ANTHROPIC_API_KEY" not in CFG:
+        st.info("To switch this on, add ANTHROPIC_API_KEY to the app's Secrets "
+                "(the same Claude API key Ping Audience Voice uses).")
+        return
+    if not st.session_state.get(vkey):
+        st.caption("Reads the most relevant comments on this period's top 10 Shorts and top 10 long-form videos "
+                   "and sums each up with AI: themes, questions, requests, complaints, brand signals and comments "
+                   "worth replying to. Takes 1–2 minutes; the result is then added to the PDF report too.")
+        st.button("Analyse comments", on_click=lambda: st.session_state.__setitem__(vkey, True))
+        return
+    tabs = st.tabs([label for _, label in VOICE_GROUPS])
+    for tab, (fmt, label) in zip(tabs, VOICE_GROUPS):
+        with tab:
+            try:
+                render_voice(voice_for(row["channel_id"], rng[0], rng[1], fmt))
+            except Exception as e:
+                st.warning(f"Couldn't analyse comments: {e}")
     if st.button("Re-run analysis"):
         voice_for.clear()
         pdf_for.clear()
