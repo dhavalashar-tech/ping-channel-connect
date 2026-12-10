@@ -10,6 +10,7 @@ Three entry points, decided by the URL:
   /                       team dashboard (password protected)
 """
 import datetime as dt
+import json
 import hmac
 import re
 import smtplib
@@ -344,9 +345,10 @@ def voice_key(channel_id, start, end):
 
 
 @st.cache_data(ttl=3600, show_spinner="Building PDF report…")
-def pdf_for(channel_id, start, end, with_voice=False):
+def pdf_for(channel_id, start, end, voice_json=""):
+    """voice_json is part of the cache key, so the PDF is rebuilt whenever the comment analysis changes."""
     data, _ = load_all(channel_id, start, end)
-    v = voices_for(channel_id, start, end) if with_voice else None
+    v = json.loads(voice_json) if voice_json else None
     return report.build_pdf(data, start, end, voice=v or None)
 
 
@@ -482,10 +484,11 @@ def dashboard(row):
 
     info = data["info"]
     try:
-        pdf_bytes = pdf_for(row["channel_id"], rng[0], rng[1],
-                            bool(st.session_state.get(voice_key(row["channel_id"], rng[0], rng[1]))))
+        voices = voices_for(row["channel_id"], rng[0], rng[1]) \
+            if st.session_state.get(voice_key(row["channel_id"], rng[0], rng[1])) else {}
+        pdf_bytes = pdf_for(row["channel_id"], rng[0], rng[1], json.dumps(voices, sort_keys=True) if voices else "")
         safe_name = re.sub(r"[^A-Za-z0-9]+", "_", (info or {}).get("snippet", {}).get("title", row["channel_id"]))
-        st.download_button("📄 Download PDF report", pdf_bytes, type="primary", mime="application/pdf",
+        st.download_button("📄 Download PDF report" + (" (with Audience Voice)" if voices else ""), pdf_bytes, type="primary", mime="application/pdf",
                            file_name=f"{safe_name}_Ping_report_{rng[0]:%d%b}-{rng[1]:%d%b%Y}.pdf")
     except Exception as e:
         st.caption(f"PDF report unavailable: {e}")
