@@ -43,14 +43,16 @@ def _to_comment(it, channel_id, titles):
     }
 
 
-def fetch_comments(creds, channel_id, video_ids, titles=None, per_video=100, allowed_ids=None):
+def fetch_comments(creds, channel_id, video_ids, titles=None, per_video=100, allowed_ids=None, api_key=None):
     """Most relevant comments on the given videos, with an 'owner replied' flag.
 
     If none of those videos has comments, falls back to the channel's most recent
     comments across all its videos. Returns (comments, problems) where problems
     counts why videos were skipped, e.g. {"commentsDisabled": 10}.
     """
-    yt = yd._yt(creds)
+    # Comments are public: read them with an API key. The owner's read-only approval
+    # doesn't cover comments (YouTube wants the broader youtube.force-ssl scope for that).
+    yt = yd.public_yt(api_key) if api_key else yd._yt(creds)
     titles = titles or {}
     out, problems = [], {}
     for vid in video_ids:

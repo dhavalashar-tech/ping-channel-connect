@@ -13,6 +13,11 @@ def _yta(creds):
     return build("youtubeAnalytics", "v2", credentials=creds, cache_discovery=False)
 
 
+def public_yt(api_key):
+    """Client for public data (e.g. comments) using a YouTube API key."""
+    return build("youtube", "v3", developerKey=api_key, cache_discovery=False)
+
+
 def my_channels(creds):
     """Channels the signed-in account authorised (for Brand Accounts: the one picked on the consent screen)."""
     resp = _yt(creds).channels().list(part="snippet,statistics", mine=True, maxResults=50).execute()

@@ -307,12 +307,16 @@ def voice_for(channel_id, start, end, fmt="All"):
     titles = dict(zip(vids["video"], vids["title"] if "title" in vids else vids["video"]))
     creds = creds_for(db.get_channel(channel_id))
     comments, problems = voice.fetch_comments(creds, channel_id, top["video"].tolist(), titles,
-                                              allowed_ids=set(vids["video"]))
+                                              allowed_ids=set(vids["video"]),
+                                              api_key=CFG.get("YOUTUBE_API_KEY"))
     if not comments:
         why = {"commentsDisabled": "comments are turned off on those videos",
                "channel-wide: commentsDisabled": "comments are turned off channel-wide",
                "forbidden": "YouTube refused access to the comments",
-               "insufficientPermissions": "the owner's approval doesn't cover comments — reconnect the channel",
+               "insufficientPermissions": "reading comments needs YOUTUBE_API_KEY in the app's Secrets",
+               "channel-wide: insufficientPermissions": "reading comments needs YOUTUBE_API_KEY in the app's Secrets",
+               "keyInvalid": "YOUTUBE_API_KEY in Secrets is not valid",
+               "accessNotConfigured": "YouTube Data API is not enabled for the API key's Google project",
                "quotaExceeded": "today's YouTube API limit for this Google project is used up (resets at 1:30 pm IST)"}
         detail = "; ".join(f"{n}× {why.get(r, r)}" for r, n in problems.items()) or \
             f"the top {label} have no viewer comments yet"
