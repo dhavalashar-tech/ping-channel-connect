@@ -417,7 +417,7 @@ def voice_section(row, rng):
         st.rerun()
 
 
-FORMAT_LABELS = {"SHORTS": "Shorts", "VIDEO_ON_DEMAND": "Videos", "LIVE_STREAM": "Live streams",
+FORMAT_LABELS = {"SHORTS": "Shorts", "VIDEOONDEMAND": "Long-form videos", "LIVESTREAM": "Live streams",
                  "STORY": "Stories", "UNSPECIFIED": "Other"}
 
 
@@ -428,7 +428,7 @@ def video_table(df):
         "Watch hrs": (df["estimatedMinutesWatched"] / 60).round(0).astype(int),
         "Avg view": df["averageViewDuration"].map(fmt_secs),
         "Length": df["length"].map(fmt_secs),
-        "Likes": df["likes"],
+        "Likes": df["likes"].clip(lower=0),
         "Subs +": df["subscribersGained"],
         "Link": "https://youtu.be/" + df["video"],
     })
@@ -444,7 +444,7 @@ def formats_section(data):
         total = fm["views"].sum() or 1
         cols = st.columns(len(fm))
         for col, (_, r) in zip(cols, fm.iterrows()):
-            col.metric(f"{FORMAT_LABELS.get(r.iloc[0], str(r.iloc[0]).title())} views",
+            col.metric(f"{FORMAT_LABELS.get(str(r.iloc[0]).upper().replace('_', ''), str(r.iloc[0]).title())} views",
                        fmt_int(r["views"]), f"{r['views'] / total:.0%} of all views", delta_color="off")
     vids = data["videos"]
     if vids.empty:
@@ -486,7 +486,7 @@ def dashboard(row):
     try:
         voices = voices_for(row["channel_id"], rng[0], rng[1]) \
             if st.session_state.get(voice_key(row["channel_id"], rng[0], rng[1])) else {}
-        pdf_bytes = pdf_for(row["channel_id"], rng[0], rng[1], json.dumps(voices, sort_keys=True) if voices else "")
+        pdf_bytes = pdf_for(row["channel_id"], rng[0], rng[1], json.dumps(voices) if voices else "")
         safe_name = re.sub(r"[^A-Za-z0-9]+", "_", (info or {}).get("snippet", {}).get("title", row["channel_id"]))
         st.download_button("📄 Download PDF report" + (" (with Audience Voice)" if voices else ""), pdf_bytes, type="primary", mime="application/pdf",
                            file_name=f"{safe_name}_Ping_report_{rng[0]:%d%b}-{rng[1]:%d%b%Y}.pdf")

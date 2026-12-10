@@ -372,10 +372,10 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None):
     fm = data.get("formats")
     if fm is not None and not fm.empty:
         _section(pdf, "Shorts vs long-form (share of views)")
-        names = {"SHORTS": "Shorts", "VIDEO_ON_DEMAND": "Videos", "LIVE_STREAM": "Live streams",
+        names = {"SHORTS": "Shorts", "VIDEOONDEMAND": "Long-form videos", "LIVESTREAM": "Live streams",
                  "STORY": "Stories", "UNSPECIFIED": "Other"}
         total = fm["views"].sum() or 1
-        _tiles(pdf, [(f"{names.get(r.iloc[0], str(r.iloc[0]).title())} views",
+        _tiles(pdf, [(f"{names.get(str(r.iloc[0]).upper().replace('_', ''), str(r.iloc[0]).title())} views",
                       f"{_n(r['views'])}  ({r['views'] / total:.0%})") for _, r in fm.head(4).iterrows()],
                per_row=min(4, len(fm)))
 
@@ -389,7 +389,8 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None):
                 continue
             _section(pdf, title_)
             rows = [(i + 1, r.get("title") or r["video"], _n(r["views"]), _n(r["estimatedMinutesWatched"] / 60),
-                     _dur(r["averageViewDuration"]), _dur(r.get("length")), _n(r["likes"]), _n(r["subscribersGained"]))
+                     _dur(r["averageViewDuration"]), _dur(r.get("length")), _n(max(0, r["likes"])),
+                     _n(r["subscribersGained"]))
                     for i, (_, r) in enumerate(df.head(10).iterrows())]
             _table(pdf, ["#", "Video", "Views", "Watch hrs", "Avg view", "Length", "Likes", "Subs +"], rows,
                    [full * .05, full * .39, full * .11, full * .1, full * .08, full * .08, full * .09, full * .1],
@@ -398,11 +399,13 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None):
         pdf.set_text_color(*GREY)
         pdf.cell(0, 5, "Shorts = videos up to 3 minutes long.", new_x="LMARGIN", new_y="NEXT")
 
-    pdf.ln(5)
+    pdf.ln(3)
+    pdf.set_auto_page_break(True, margin=8)       # let the short source note use the bottom margin
     pdf.set_font("Noto", size=7.5)
     pdf.set_text_color(*GREY)
     pdf.multi_cell(0, 4, "Source: YouTube Analytics API. Figures are YouTube's estimates for the period shown and "
                          "may differ slightly from YouTube Studio due to data processing delays (usually 2–3 days).")
+    pdf.set_auto_page_break(True, margin=18)
     if voice:
         if "summary" in voice:            # a single analysis
             _voice(pdf, voice)
