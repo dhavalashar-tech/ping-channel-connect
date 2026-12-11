@@ -247,6 +247,31 @@ def add_channel_tab():
                 st.error(f"Email failed: {e}")
 
 
+def last_12_months():
+    today = dt.date.today()
+    first_this = today.replace(day=1)
+    end = (first_this - dt.timedelta(days=1)).replace(day=1)            # first day of last full month
+    start = (end.replace(day=1) - dt.timedelta(days=330)).replace(day=1)  # 11 months before that
+    return start, end
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner="Fetching 12-month trend…")
+def load_yearly(channel_id):
+    """Monthly views / watch time for the last 12 full months (independent of the chosen date range)."""
+    row = db.get_channel(channel_id)
+    creds = creds_for(row)
+    start, end = last_12_months()
+    metrics = "views,estimatedMinutesWatched,subscribersGained"
+    last_day = (end.replace(day=28) + dt.timedelta(days=4)).replace(day=1) - dt.timedelta(days=1)
+    try:
+        df = yd.run_report(creds, start.isoformat(), end.isoformat(), metrics, dimensions="month", sort="month")
+    except HttpError:
+        df = yd.run_report(creds, start.isoformat(), last_day.isoformat(), metrics, dimensions="month", sort="month")
+    if not df.empty:
+        df["watch_hours"] = df["estimatedMinutesWatched"] / 60
+    return df
+
+
 @st.cache_data(ttl=3600, show_spinner="Fetching data from YouTube…")
 def load_all(channel_id, start, end):
     row = db.get_channel(channel_id)
@@ -349,12 +374,25 @@ def voice_key(channel_id, start, end):
     return f"voice::{channel_id}::{start}::{end}"
 
 
+PDF_SECTIONS = ["Channel at a glance", "Performance in this period", "Revenue", "Daily trends",
+                "12-month trend", "Traffic sources", "Top countries", "Top cities", "Audience age & gender",
+                "Shorts vs long-form", "Audience Voice"]
+PDF_DEFAULT = [x for x in PDF_SECTIONS if x != "Revenue"]   # creator earnings are usually not for brands
+
+
 @st.cache_data(ttl=3600, show_spinner="Building PDF report…")
-def pdf_for(channel_id, start, end, voice_json=""):
-    """voice_json is part of the cache key, so the PDF is rebuilt whenever the comment analysis changes."""
+def pdf_for(channel_id, start, end, voice_json="", sections=tuple(PDF_DEFAULT), prepared_for=""):
+    """All arguments are part of the cache key, so the PDF is rebuilt whenever any of them changes."""
     data, _ = load_all(channel_id, start, end)
-    v = json.loads(voice_json) if voice_json else None
-    return report.build_pdf(data, start, end, voice=v or None)
+    data = dict(data)
+    if "12-month trend" in sections:
+        try:
+            data["yearly"] = load_yearly(channel_id)
+        except Exception:
+            pass
+    v = json.loads(voice_json) if voice_json and "Audience Voice" in sections else None
+    return report.build_pdf(data, start, end, voice=v or None, sections=list(sections),
+                            prepared_for=prepared_for.strip())
 
 
 def md(text):
@@ -442,6 +480,34 @@ def video_table(df):
                                 "Views": st.column_config.NumberColumn(format="localized")})
 
 
+def yearly_section(row):
+    st.markdown("**📅 12-month trend (last 12 full months)**")
+    try:
+        y = load_yearly(row["channel_id"])
+    except Exception as e:
+        st.caption(f"12-month trend unavailable: {e}")
+        return
+    if y.empty:
+        st.caption("No monthly data yet.")
+        return
+    y = y.copy()
+    y["Month"] = pd.to_datetime(y["month"]).dt.strftime("%b %Y")
+    top = y.nlargest(3, "watch_hours")
+    low = y.nsmallest(1, "watch_hours").iloc[0]
+    avg = y["watch_hours"].mean() or 1
+    a, b, c = st.columns(3)
+    a.metric("Peak month (watch time)", top.iloc[0]["Month"], f"{top.iloc[0]['watch_hours'] / avg - 1:+.0%} vs average",
+             delta_color="off")
+    b.metric("Quietest month", low["Month"], f"{low['watch_hours'] / avg - 1:+.0%} vs average", delta_color="off")
+    c.metric("Best months to pitch", ", ".join(pd.to_datetime(top["month"]).dt.strftime("%b")))
+    chart = y.set_index(pd.to_datetime(y["month"]))[["watch_hours"]].rename(columns={"watch_hours": "Watch hours"})
+    st.bar_chart(chart)
+    with st.expander("Monthly numbers"):
+        st.dataframe(pd.DataFrame({"Month": y["Month"], "Views": y["views"],
+                                   "Watch hours": y["watch_hours"].round(0).astype(int),
+                                   "Subscribers gained": y["subscribersGained"]}), hide_index=True, width="stretch")
+
+
 def formats_section(data):
     st.markdown("**Shorts vs long-form**")
     fm = data.get("formats")
@@ -477,6 +543,7 @@ def dashboard(row):
         return
     if c2.button("Refresh data"):
         load_all.clear()
+        load_yearly.clear()
         pdf_for.clear()
         voice_for.clear()
 
@@ -488,15 +555,26 @@ def dashboard(row):
         return
 
     info = data["info"]
-    try:
-        voices = voices_for(row["channel_id"], rng[0], rng[1]) \
-            if st.session_state.get(voice_key(row["channel_id"], rng[0], rng[1])) else {}
-        pdf_bytes = pdf_for(row["channel_id"], rng[0], rng[1], json.dumps(voices) if voices else "")
-        safe_name = re.sub(r"[^A-Za-z0-9]+", "_", (info or {}).get("snippet", {}).get("title", row["channel_id"]))
-        st.download_button("📄 Download PDF report" + (" (with Audience Voice)" if voices else ""), pdf_bytes, type="primary", mime="application/pdf",
-                           file_name=f"{safe_name}_Ping_report_{rng[0]:%d%b}-{rng[1]:%d%b%Y}.pdf")
-    except Exception as e:
-        st.caption(f"PDF report unavailable: {e}")
+    with st.expander("📄 PDF report — choose sections & brand", expanded=False):
+        cid = row["channel_id"]
+        brand = st.text_input("Prepared for (brand name, optional)", key=f"brand::{cid}",
+                              placeholder="e.g. Tata Sampann")
+        sections = st.multiselect("Sections to include", PDF_SECTIONS, default=PDF_DEFAULT, key=f"sec::{cid}",
+                                  help="Revenue is off by default because creator earnings usually aren't shared with brands.")
+        st.caption("The date range above applies to every section except the 12-month trend. "
+                   "Audience Voice is included only after you run 'Analyse comments' below.")
+        try:
+            voices = voices_for(cid, rng[0], rng[1]) \
+                if st.session_state.get(voice_key(cid, rng[0], rng[1])) and "Audience Voice" in sections else {}
+            pdf_bytes = pdf_for(cid, rng[0], rng[1], json.dumps(voices) if voices else "",
+                                tuple(x for x in PDF_SECTIONS if x in sections), brand or "")
+            safe_name = re.sub(r"[^A-Za-z0-9]+", "_", (info or {}).get("snippet", {}).get("title", cid))
+            suffix = f"_for_{re.sub(r'[^A-Za-z0-9]+', '_', brand).strip('_')}" if brand.strip() else ""
+            st.download_button("📄 Download PDF report" + (" (with Audience Voice)" if voices else ""), pdf_bytes,
+                               type="primary", mime="application/pdf",
+                               file_name=f"{safe_name}_Ping_report{suffix}_{rng[0]:%d%b}-{rng[1]:%d%b%Y}.pdf")
+        except Exception as e:
+            st.caption(f"PDF report unavailable: {e}")
 
     if info:
         stats = info.get("statistics", {})
@@ -568,6 +646,7 @@ def dashboard(row):
         else:
             st.caption("Not enough viewers for demographics.")
 
+    yearly_section(row)
     formats_section(data)
 
     d1, d2 = st.columns(2)

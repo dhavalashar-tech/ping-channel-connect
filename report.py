@@ -254,7 +254,51 @@ def _voice(pdf, v, label=""):
                          "into English; treat percentages as approximate.", new_x="LMARGIN", new_y="NEXT")
 
 
-def build_pdf(data, start, end, prepared_by="Ping Network", voice=None):
+SECTION_KEYS = {
+    "Performance in this period": ["totals"],
+    "Revenue": ["revenue", "revenue_daily"],
+    "Daily trends": ["daily"],
+    "12-month trend": ["yearly"],
+    "Traffic sources": ["traffic"],
+    "Top countries": ["geo"],
+    "Top cities": ["cities"],
+    "Audience age & gender": ["demo", "demo_in"],
+    "Shorts vs long-form": ["formats", "videos"],
+}
+
+
+def _yearly_chart(y):
+    x = pd.to_datetime(y["month"])
+    hrs = y["watch_hours"]
+    top3 = set(hrs.nlargest(3).index)
+    colors = [[c / 255 for c in (ACCENT if i in top3 else NAVY)] for i in y.index]
+    fig, ax = plt.subplots(figsize=(8, 2.8), dpi=160)
+    ax.bar(x.dt.strftime("%b %y"), hrs, color=colors, width=0.7)
+    ax.set_title("Monthly watch time (hours) — peak months highlighted", loc="left", fontsize=10,
+                 color="#1F3A5F", fontweight="bold")
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
+    ax.spines["left"].set_color("#cccccc")
+    ax.spines["bottom"].set_color("#cccccc")
+    ax.tick_params(labelsize=7.5, colors="#555555")
+    ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    ax.grid(axis="y", color="#eeeeee", linewidth=0.8)
+    ax.set_axisbelow(True)
+    fig.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png")
+    plt.close(fig)
+    buf.seek(0)
+    return buf
+
+
+def build_pdf(data, start, end, prepared_by="Ping Network", voice=None, sections=None, prepared_for=""):
+    if sections is not None:
+        dropped = {k for sec, keys in SECTION_KEYS.items() if sec not in sections for k in keys}
+        data = {k: v for k, v in data.items() if k not in dropped}
+        if "Audience Voice" not in sections:
+            voice = None
+    show_glance = sections is None or "Channel at a glance" in sections
     pdf = _setup()
     info = data.get("info") or {}
     title = info.get("snippet", {}).get("title", "YouTube channel")
@@ -278,14 +322,16 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None):
     pdf.set_text_color(210, 220, 235)
     pdf.cell(0, 5, f"Period: {start:%d %b %Y} – {end:%d %b %Y}     Channel ID: {channel_id}",
              new_x="LMARGIN", new_y="NEXT")
-    pdf.cell(0, 5, f"Prepared by {prepared_by} on {dt.date.today():%d %b %Y}", new_x="LMARGIN", new_y="NEXT")
+    who = f"Prepared for {prepared_for} by {prepared_by}" if prepared_for else f"Prepared by {prepared_by}"
+    pdf.cell(0, 5, f"{who} on {dt.date.today():%d %b %Y}", new_x="LMARGIN", new_y="NEXT")
     pdf.set_y(52)
 
     # ---- channel at a glance
-    _section(pdf, "Channel at a glance (lifetime)")
-    _tiles(pdf, [("Subscribers", _n(stats.get("subscriberCount"))),
-                 ("Total views", _n(stats.get("viewCount"))),
-                 ("Videos", _n(stats.get("videoCount")))], per_row=3)
+    if show_glance:
+        _section(pdf, "Channel at a glance (lifetime)")
+        _tiles(pdf, [("Subscribers", _n(stats.get("subscriberCount"))),
+                     ("Total views", _n(stats.get("viewCount"))),
+                     ("Videos", _n(stats.get("videoCount")))], per_row=3)
 
     # ---- period performance
     t = data.get("totals")
@@ -330,6 +376,26 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None):
         pdf.ln(2)
         pdf.image(_chart(rd, "estimatedRevenue", "Daily estimated revenue (USD)", (46, 139, 87), money=True),
                   w=pdf.w - 30)
+
+    # ---- 12-month trend
+    y = data.get("yearly")
+    if y is not None and not y.empty:
+        y = y.reset_index(drop=True)
+        if pdf.get_y() > 200:
+            pdf.add_page()
+        _section(pdf, "12-month trend (last 12 full months)")
+        pdf.image(_yearly_chart(y), w=pdf.w - 30)
+        months = pd.to_datetime(y["month"])
+        top = y["watch_hours"].nlargest(3)
+        avg = y["watch_hours"].mean() or 1
+        low_i = y["watch_hours"].idxmin()
+        pdf.set_font("Noto", size=9)
+        pdf.set_text_color(30, 30, 30)
+        peaks = ", ".join(f"{months[i]:%b %Y} ({y['watch_hours'][i] / avg - 1:+.0%})" for i in top.index)
+        pdf.multi_cell(0, 5, f"Peak months by watch time: {peaks} vs the monthly average. "
+                             f"Quietest month: {months[low_i]:%b %Y} ({y['watch_hours'][low_i] / avg - 1:+.0%}). "
+                             f"Total over 12 months: {_n(y['views'].sum())} views, {_n(y['watch_hours'].sum())} watch hours.",
+                       new_x="LMARGIN", new_y="NEXT")
 
     full = pdf.w - pdf.l_margin - pdf.r_margin
 
