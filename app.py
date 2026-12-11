@@ -277,6 +277,11 @@ def load_all(channel_id, start, end):
     safe("geo", lambda: yd.run_report(
         creds, s, e, "views,estimatedMinutesWatched", dimensions="country", sort="-views", max_results=25))
     safe("demo", lambda: yd.run_report(creds, s, e, "viewerPercentage", dimensions="ageGroup,gender"))
+    safe("demo_in", lambda: yd.run_report(creds, s, e, "viewerPercentage", dimensions="ageGroup,gender",
+                                          filters="country==IN"))
+    safe("cities", lambda: yd.run_report(
+        creds, s, e, "views,estimatedMinutesWatched,averageViewDuration", dimensions="city,country",
+        sort="-views", max_results=25))
 
     if go.YTA_MONETARY in (row["granted_scopes"] or "").split():
         safe("revenue", lambda: yd.run_report(
@@ -540,12 +545,26 @@ def dashboard(row):
         st.dataframe(data["traffic"], hide_index=True, width="stretch")
         st.markdown("**Top countries**")
         st.dataframe(data["geo"], hide_index=True, width="stretch")
+        cities = data.get("cities")
+        if cities is not None and not cities.empty:
+            st.markdown("**Top cities**")
+            total = cities["views"].sum() or 1
+            st.dataframe(pd.DataFrame({
+                "City": cities["city"], "Country": cities["country"].map(report._country),
+                "Views": cities["views"], "Share of top 25": (cities["views"] / total).map("{:.1%}".format),
+                "Watch hrs": (cities["estimatedMinutesWatched"] / 60).round(0).astype(int),
+                "Avg view": cities["averageViewDuration"].map(fmt_secs)}), hide_index=True, width="stretch")
+            st.caption("YouTube's estimated city of each view. YouTube doesn't give age or gender per city.")
     with right:
         st.markdown("**Audience age & gender (% of views)**")
-        demo = data["demo"]
+        opts = ["All viewers"] + (["India only"] if not data.get("demo_in", pd.DataFrame()).empty else [])
+        which = st.radio("Audience", opts, horizontal=True, label_visibility="collapsed") if len(opts) > 1 else opts[0]
+        demo = data["demo_in"] if which == "India only" else data["demo"]
         if not demo.empty:
-            demo = demo.pivot(index="ageGroup", columns="gender", values="viewerPercentage").fillna(0)
-            st.bar_chart(demo)
+            piv = demo.pivot(index="ageGroup", columns="gender", values="viewerPercentage").fillna(0)
+            st.bar_chart(piv)
+            g = demo.groupby("gender")["viewerPercentage"].sum()
+            st.caption(" · ".join(f"{k.replace('user_specified', 'other').title()}: {v:.0f}%" for k, v in g.items()))
         else:
             st.caption("Not enough viewers for demographics.")
 

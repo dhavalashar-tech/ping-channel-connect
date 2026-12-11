@@ -353,16 +353,35 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None):
         _table(pdf, ["Country", "Views", "Share of top 25", "Watch hours"], rows,
                [full * .5, full * .18, full * .14, full * .18], ["L", "R", "R", "R"])
 
+    # ---- top cities
+    cities = data.get("cities")
+    if cities is not None and not cities.empty:
+        _section(pdf, "Top cities")
+        total = cities["views"].sum() or 1
+        rows = [(c, _country(k), _n(v), f"{v / total:.1%}", _n(m / 60))
+                for c, k, v, m in zip(cities["city"], cities["country"], cities["views"],
+                                      cities["estimatedMinutesWatched"])][:15]
+        _table(pdf, ["City", "Country", "Views", "Share of top 25", "Watch hours"], rows,
+               [full * .32, full * .22, full * .15, full * .15, full * .16], ["L", "L", "R", "R", "R"])
+        pdf.set_font("Noto", size=7.5)
+        pdf.set_text_color(*GREY)
+        pdf.cell(0, 5, "YouTube's estimated city of each view. YouTube does not report age or gender per city.",
+                 new_x="LMARGIN", new_y="NEXT")
+
     # ---- audience
-    demo = data.get("demo")
-    if demo is not None and not demo.empty:
-        _section(pdf, "Audience (share of views)")
+    for key, title in (("demo", "Audience: all viewers (share of views)"),
+                       ("demo_in", "Audience in India (share of India's views)")):
+        demo = data.get(key)
+        if demo is None or demo.empty:
+            continue
+        _section(pdf, title)
         piv = demo.pivot_table(index="ageGroup", columns="gender", values="viewerPercentage",
                                aggfunc="sum").fillna(0)
         genders = [g for g in ("female", "male", "user_specified") if g in piv.columns]
         rows = []
         for age, r in piv.iterrows():
             rows.append([age.replace("age", "")] + [f"{r[g]:.1f}%" for g in genders] + [f"{r.sum():.1f}%"])
+        rows.append(["All ages"] + [f"{piv[g].sum():.1f}%" for g in genders] + [f"{piv.values.sum():.0f}%"])
         labels = {"female": "Female", "male": "Male", "user_specified": "Other"}
         n = len(genders) + 2
         _table(pdf, ["Age group"] + [labels[g] for g in genders] + ["Total"], rows,
