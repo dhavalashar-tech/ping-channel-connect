@@ -561,8 +561,15 @@ def dashboard(row):
                               placeholder="e.g. Tata Sampann")
         sections = st.multiselect("Sections to include", PDF_SECTIONS, default=PDF_DEFAULT, key=f"sec::{cid}",
                                   help="Revenue is off by default because creator earnings usually aren't shared with brands.")
-        st.caption("The date range above applies to every section except the 12-month trend. "
-                   "Audience Voice is included only after you run 'Analyse comments' below.")
+        st.caption("The date range above applies to every section except the 12-month trend.")
+        vk = voice_key(cid, rng[0], rng[1])
+        if "Audience Voice" in sections and not st.session_state.get(vk):
+            if "ANTHROPIC_API_KEY" in CFG:
+                st.info("Audience Voice isn't in this PDF yet: the comments haven't been analysed for this date range.")
+                st.button("➕ Add Audience Voice to this report (takes 1–2 minutes)", key=f"addvoice::{cid}",
+                          on_click=lambda: st.session_state.__setitem__(vk, True))
+            else:
+                st.caption("Audience Voice needs ANTHROPIC_API_KEY in the app's Secrets.")
         try:
             voices = voices_for(cid, rng[0], rng[1]) \
                 if st.session_state.get(voice_key(cid, rng[0], rng[1])) and "Audience Voice" in sections else {}
