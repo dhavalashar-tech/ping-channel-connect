@@ -421,7 +421,7 @@ def voice_key(channel_id, start, end):
     return f"voice::{channel_id}::{start}::{end}"
 
 
-PDF_SECTIONS = ["Channel at a glance", "Creator USP (lifetime)", "Performance in this period", "Revenue", "Daily trends",
+PDF_SECTIONS = ["Summary", "Channel at a glance", "Creator USP (lifetime)", "Performance in this period", "Revenue", "Daily trends",
                 "12-month trend", "Traffic sources", "Top countries", "Top cities", "Audience age & gender",
                 "Shorts vs long-form", "Last 10 uploads", "Audience Voice"]
 PDF_DEFAULT = [x for x in PDF_SECTIONS if x != "Revenue"]   # creator earnings are usually not for brands
@@ -568,6 +568,32 @@ def yearly_section(row):
         st.dataframe(pd.DataFrame({"Month": y["Month"], "Views": y["views"],
                                    "Watch hours": y["watch_hours"].round(0).astype(int),
                                    "Subscribers gained": y["subscribersGained"]}), hide_index=True, width="stretch")
+
+
+def summary_box(row, data, rng):
+    cid = row["channel_id"]
+    d = dict(data)
+    try:
+        d["yearly"] = load_yearly(cid)
+    except Exception:
+        pass
+    if st.session_state.get(usp_key(cid, usp_week())):
+        try:
+            d["usp"] = usp_for(cid, usp_week())
+        except Exception:
+            pass
+    v = None
+    if st.session_state.get(voice_key(cid, rng[0], rng[1])):
+        v = voices_for(cid, rng[0], rng[1]) or None
+    tiles, pts = report.safe_summary(d, rng[0], rng[1], v)
+    if not pts:
+        return
+    with st.expander("📋 Summary — the report in one minute", expanded=True):
+        cols = st.columns(len(tiles)) if tiles else []
+        for col, (label, value) in zip(cols, tiles):
+            col.metric(label, value)
+        st.markdown("\n".join(f"- **{label}:** {md(text)}" for label, text in pts))
+        st.caption("Built from this report's own numbers. The same summary opens the PDF.")
 
 
 def usp_section(row):
@@ -799,6 +825,7 @@ def dashboard(row):
         a.metric("Subscribers (lifetime)", fmt_int(stats.get("subscriberCount")))
         b.metric("Views (lifetime)", fmt_int(stats.get("viewCount")))
         c.metric("Videos", fmt_int(stats.get("videoCount")))
+        summary_box(row, data, rng)
         usp_section(row)
 
     st.markdown(f"#### {rng[0]:%d %b %Y} – {rng[1]:%d %b %Y}")

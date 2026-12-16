@@ -420,6 +420,145 @@ def _yearly_chart(y):
     return buf
 
 
+def summary_points(data, start, end, voice=None):
+    """Plain-language summary built only from the report's own numbers: (tiles, bullets)."""
+    tiles, pts = [], []
+    stats = (data.get("info") or {}).get("statistics", {})
+    period = f"{start:%d %b}–{end:%d %b %Y}"
+    u = data.get("usp") or {}
+    if u.get("usp"):
+        pts.append(("Positioning", u["usp"]))
+
+    t = data.get("totals")
+    if t is not None and not t.empty:
+        r = t.iloc[0]
+        views = r["views"] or 0
+        eng = (max(r["likes"], 0) + r["comments"] + r["shares"]) / views * 100 if views else 0
+        net = int(r["subscribersGained"] - r["subscribersLost"])
+        tiles += [("Views (period)", _n(views)), ("Watch hours", _n(r["estimatedMinutesWatched"] / 60)),
+                  ("Engagement rate", f"{eng:.2f}%")]
+        pts.append(("Reach", f"{_n(views)} views and {_n(r['estimatedMinutesWatched'] / 60)} watch hours in {period}; "
+                             f"{net:+,} net subscribers. Viewers watch {_dur(r['averageViewDuration'])} per view on average."))
+        pts.append(("Engagement", f"{eng:.2f}% of views led to a like, comment or share "
+                                  f"({_n(max(r['likes'], 0))} likes, {_n(r['comments'])} comments, {_n(r['shares'])} shares)."))
+
+    tr = data.get("traffic")
+    if tr is not None and not tr.empty:
+        total = tr["views"].sum() or 1
+        src = dict(zip(tr.iloc[:, 0], tr["views"]))
+        ads = src.get("ADVERTISING", 0)
+        top_src = tr.iloc[0, 0]
+        if ads / total >= 0.10:
+            pts.append(("Paid vs organic", f"{ads / total:.0%} of views came from YouTube ads (paid promotion); "
+                                           f"about {_n(total - ads)} views were organic."))
+        else:
+            pts.append(("Discovery", f"Most views come from {TRAFFIC_NAMES.get(top_src, str(top_src).title()).lower()} "
+                                     f"({src.get(top_src, 0) / total:.0%}); YouTube ads bring {ads / total:.0%}."))
+
+    demo = data.get("demo_in") if data.get("demo_in") is not None and not data.get("demo_in").empty else data.get("demo")
+    geo = data.get("geo")
+    if demo is not None and not demo.empty:
+        g = demo.groupby("gender")["viewerPercentage"].sum()
+        a = demo.groupby("ageGroup")["viewerPercentage"].sum().sort_values(ascending=False)
+        lead = "women" if g.get("female", 0) >= g.get("male", 0) else "men"
+        share = max(g.get("female", 0), g.get("male", 0))
+        ages = a.head(2)
+        where = " in India" if demo is data.get("demo_in") else ""
+        age_txt = " and ".join(str(x).replace("age", "") for x in ages.index)
+        line = (f"Mostly {lead} ({share:.0f}%{where}), aged {age_txt} "
+                f"({ages.sum():.0f}%{' together' if len(ages) > 1 else ''}).")
+        tiles.append((f"{lead.title()} viewers", f"{share:.0f}%"))
+        if geo is not None and not geo.empty:
+            gt = geo["views"].sum() or 1
+            line += f" {geo['views'].iloc[0] / gt:.0%} of views come from {_country(geo['country'].iloc[0])}."
+        pts.append(("Audience", line))
+    cities = data.get("cities")
+    if cities is not None and not cities.empty:
+        ct = cities["views"].sum() or 1
+        tiles.append(("Top city", str(cities["city"].iloc[0])))
+        pts.append(("Top cities", ", ".join(f"{c} ({v / ct:.0%})" for c, v in
+                                             zip(cities["city"].head(4), cities["views"].head(4)))
+                    + " of views from the top 25 cities."))
+
+    fm = data.get("formats")
+    if fm is not None and not fm.empty:
+        ft = fm["views"].sum() or 1
+        wt = fm["estimatedMinutesWatched"].sum() or 1
+        sh = fm[fm.iloc[:, 0].astype(str).str.upper() == "SHORTS"]
+        if not sh.empty:
+            sv, sw = sh["views"].iloc[0] / ft, sh["estimatedMinutesWatched"].iloc[0] / wt
+            tiles.append(("Views from Shorts", f"{sv:.0%}"))
+            pts.append(("Shorts vs long-form", f"Shorts bring {sv:.0%} of views and {sw:.0%} of watch time; "
+                                               f"long-form brings the other {1 - sw:.0%} of watch time."))
+
+    y = data.get("yearly")
+    if y is not None and not y.empty:
+        top = y.nlargest(3, "watch_hours")
+        months = ", ".join(pd.to_datetime(top["month"]).dt.strftime("%b %Y"))
+        pts.append(("Best time to pitch", f"Watch time peaks in {months} (last 12 months)."))
+
+    cw = u.get("content_that_works") or []
+    if cw:
+        pts.append(("What works best", "; ".join(f"{c.get('category')} ({c.get('share_of_top_views_pct')}% of top views)"
+                                                 for c in cw[:3]) + "."))
+    rec = data.get("recent")
+    if rec is not None and not rec.empty:
+        best = rec.loc[rec["engagement_rate"].idxmax()]
+        pts.append(("Latest uploads", f"Last {len(rec)} uploads average {rec['engagement_rate'].mean():.2f}% engagement; "
+                                      f"best: \u201c{best['title']}\u201d ({best['engagement_rate']:.2f}%)."))
+
+    if voice:
+        vs = voice if "summary" not in voice else {"": voice}
+        moods = [f"{v.get('sentiment', {}).get('positive', 0)}% positive{' on ' + (k if k == 'Shorts' else k.lower()) if k else ''}"
+                 for k, v in vs.items() if v.get("sentiment")]
+        signals = [x for v in vs.values() for x in v.get("brand_signals", [])][:2]
+        line = "Comments are " + " and ".join(moods) + "." if moods else ""
+        if signals:
+            line += " Brand signals: " + "; ".join(signals) + "."
+        if line:
+            pts.append(("What viewers say", line.strip()))
+
+    rev = data.get("revenue")
+    if rev is not None and not rev.empty:
+        pts.append(("Revenue", f"Estimated {_money(rev.iloc[0]['estimatedRevenue'])} in the period at a "
+                               f"{_money(rev.iloc[0]['cpm'])} CPM."))
+    return tiles[:6], pts
+
+
+def safe_summary(data, start, end, voice=None):
+    try:
+        return summary_points(data, start, end, voice)
+    except Exception:
+        return [], []
+
+
+def _summary(pdf, data, start, end, voice):
+    tiles, pts = safe_summary(data, start, end, voice)
+    if not tiles and not pts:
+        return
+    _section(pdf, "Summary")
+    if tiles:
+        _tiles(pdf, tiles, per_row=3 if len(tiles) in (3, 5, 6) else 4)
+    w_label = 38
+    for label, text in pts:
+        if pdf.get_y() > 262:
+            pdf.add_page()
+        y = pdf.get_y()
+        pdf.set_font("Noto", "B", 9)
+        pdf.set_text_color(*ACCENT)
+        pdf.set_xy(pdf.l_margin, y)
+        pdf.multi_cell(w_label, 5, label, new_x="RIGHT", new_y="TOP")
+        y_label = pdf.get_y()
+        pdf.set_font("Noto", size=9)
+        pdf.set_text_color(30, 30, 30)
+        pdf.set_xy(pdf.l_margin + w_label, y)
+        pdf.multi_cell(0, 5, text, align="L", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_y(max(pdf.get_y(), y_label) + 1.8)
+    pdf.set_font("Noto", size=7.5)
+    pdf.set_text_color(*GREY)
+    pdf.multi_cell(0, 4, "Details, charts and sources follow on the next pages.", new_x="LMARGIN", new_y="NEXT")
+
+
 def build_pdf(data, start, end, prepared_by="Ping Network", voice=None, sections=None, prepared_for=""):
     if sections is not None:
         dropped = {k for sec, keys in SECTION_KEYS.items() if sec not in sections for k in keys}
@@ -427,6 +566,7 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None, sections
         if "Audience Voice" not in sections:
             voice = None
     show_glance = sections is None or "Channel at a glance" in sections
+    show_summary = sections is None or "Summary" in sections
     pdf = _setup()
     info = data.get("info") or {}
     title = info.get("snippet", {}).get("title", "YouTube channel")
@@ -453,6 +593,12 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None, sections
     who = f"Prepared for {prepared_for} by {prepared_by}" if prepared_for else f"Prepared by {prepared_by}"
     pdf.cell(0, 5, f"{who} on {dt.date.today():%d %b %Y}", new_x="LMARGIN", new_y="NEXT")
     pdf.set_y(52)
+
+    # ---- summary
+    if show_summary:
+        _summary(pdf, data, start, end, voice)
+        if pdf.page_no() == 1 and pdf.get_y() > 150:
+            pdf.add_page()
 
     # ---- channel at a glance
     if show_glance:
