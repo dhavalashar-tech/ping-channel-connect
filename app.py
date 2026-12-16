@@ -23,6 +23,7 @@ from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 
 import db
+import recent
 import report
 import voice
 import google_oauth as go
@@ -322,6 +323,26 @@ def load_all(channel_id, start, end):
     return out, errors
 
 
+@st.cache_data(ttl=3 * 3600, show_spinner="Fetching the last 10 uploads…")
+def load_recent(channel_id, day):
+    """day (today's date) is in the cache key so the list refreshes daily."""
+    return recent.performance(creds_for(db.get_channel(channel_id)), channel_id, 10)
+
+
+@st.cache_data(ttl=86400, show_spinner="Reading comments on the last 10 uploads and asking AI… (1–2 minutes)")
+def decode_recent(channel_id, day):
+    df = load_recent(channel_id, day)
+    if df.empty:
+        raise ValueError("No uploads found.")
+    row = db.get_channel(channel_id)
+    return recent.decode(creds_for(row), channel_id, row.get("channel_title") or channel_id, df,
+                         CFG["ANTHROPIC_API_KEY"], CFG.get("ANTHROPIC_MODEL"), CFG.get("YOUTUBE_API_KEY"))
+
+
+def recent_key(channel_id, day):
+    return f"recent::{channel_id}::{day}"
+
+
 VOICE_GROUPS = [("Short", "📱 Shorts"), ("Long-form", "🎬 Long-form videos")]
 
 
@@ -376,15 +397,22 @@ def voice_key(channel_id, start, end):
 
 PDF_SECTIONS = ["Channel at a glance", "Performance in this period", "Revenue", "Daily trends",
                 "12-month trend", "Traffic sources", "Top countries", "Top cities", "Audience age & gender",
-                "Shorts vs long-form", "Audience Voice"]
+                "Shorts vs long-form", "Last 10 uploads", "Audience Voice"]
 PDF_DEFAULT = [x for x in PDF_SECTIONS if x != "Revenue"]   # creator earnings are usually not for brands
 
 
 @st.cache_data(ttl=3600, show_spinner="Building PDF report…")
-def pdf_for(channel_id, start, end, voice_json="", sections=tuple(PDF_DEFAULT), prepared_for=""):
+def pdf_for(channel_id, start, end, voice_json="", sections=tuple(PDF_DEFAULT), prepared_for="", recent_json=""):
     """All arguments are part of the cache key, so the PDF is rebuilt whenever any of them changes."""
     data, _ = load_all(channel_id, start, end)
     data = dict(data)
+    if "Last 10 uploads" in sections:
+        try:
+            data["recent"] = load_recent(channel_id, dt.date.today().isoformat())
+            if recent_json:
+                data["recent_decode"] = json.loads(recent_json)
+        except Exception:
+            pass
     if "12-month trend" in sections:
         try:
             data["yearly"] = load_yearly(channel_id)
@@ -508,6 +536,70 @@ def yearly_section(row):
                                    "Subscribers gained": y["subscribersGained"]}), hide_index=True, width="stretch")
 
 
+def recent_section(row):
+    st.divider()
+    st.subheader("🆕 Last 10 uploads — performance & comment decoding")
+    cid, today = row["channel_id"], dt.date.today().isoformat()
+    try:
+        df = load_recent(cid, today)
+    except Exception as e:
+        st.caption(f"Couldn't load the latest uploads: {e}")
+        return
+    if df.empty:
+        st.caption("No uploads found.")
+        return
+    a, b, c, d = st.columns(4)
+    a.metric("Avg engagement rate", f"{df['engagement_rate'].mean():.2f}%")
+    best_v = df.loc[df["views"].idxmax()]
+    best_e = df.loc[df["engagement_rate"].idxmax()]
+    b.metric("Most views", fmt_int(best_v["views"]), best_v["title"][:40], delta_color="off")
+    c.metric("Best engagement", f"{best_e['engagement_rate']:.2f}%", best_e["title"][:40], delta_color="off")
+    d.metric("Avg % of video watched", f"{df['averageViewPercentage'].mean():.0f}%")
+    st.dataframe(pd.DataFrame({
+        "Video": df["title"], "Published": df["published"], "Format": df["format"],
+        "Length": df["length"].map(fmt_secs), "Views": df["views"].astype(int),
+        "Watch hrs": df["watch_hours"].round(0).astype(int),
+        "Avg % viewed": df["averageViewPercentage"].round(0).astype(int).astype(str) + "%",
+        "Likes": df["likes"].astype(int), "Comments": df["comments"].astype(int), "Shares": df["shares"].astype(int),
+        "Engagement": df["engagement_rate"].map("{:.2f}%".format), "Subs +": df["subscribersGained"].astype(int),
+        "Link": "https://youtu.be/" + df["video"]}), hide_index=True, width="stretch",
+        column_config={"Link": st.column_config.LinkColumn("Link", display_text="Open"),
+                       "Views": st.column_config.NumberColumn(format="localized")})
+    st.caption("Figures are each video's totals from upload until today. Engagement = (likes + comments + shares) ÷ views. "
+               "Videos from the last 2–3 days may show low numbers until YouTube catches up.")
+
+    rk = recent_key(cid, today)
+    if "ANTHROPIC_API_KEY" not in CFG:
+        return
+    if not st.session_state.get(rk):
+        st.button("Decode comments on these 10 uploads", key=f"decode::{cid}",
+                  on_click=lambda: st.session_state.__setitem__(rk, True))
+        return
+    try:
+        dec = decode_recent(cid, today)
+    except Exception as e:
+        st.session_state[rk] = False
+        st.warning(f"Couldn't decode comments: {e}")
+        return
+    if dec.get("takeaways"):
+        st.markdown("**💡 Takeaways across the last 10 uploads**")
+        st.markdown("\n".join(f"- {md(t)}" for t in dec["takeaways"]))
+    titles = dict(zip(df["video"], df["title"]))
+    for v in dec.get("videos", []):
+        sent = v.get("sentiment") or {}
+        label = titles.get(v.get("video"), v.get("video"))
+        tag = f"😊 {sent.get('positive', 0)}% · 😞 {sent.get('negative', 0)}%" if sent else "no comments"
+        with st.expander(f"{label} — {tag}"):
+            st.markdown(md(v.get("summary", "")))
+            if v.get("themes"):
+                st.markdown("**Themes:** " + md(", ".join(v["themes"])))
+            if v.get("questions"):
+                st.markdown("**Viewers ask:** " + md(" · ".join(v["questions"])))
+            if v.get("standout_comment"):
+                st.markdown(f"> {md(v['standout_comment'])}")
+    st.caption(f"AI summary of {dec.get('comments_read', 0)} top comments across these uploads; treat percentages as approximate.")
+
+
 def formats_section(data):
     st.markdown("**Shorts vs long-form**")
     fm = data.get("formats")
@@ -570,11 +662,23 @@ def dashboard(row):
                           on_click=lambda: st.session_state.__setitem__(vk, True))
             else:
                 st.caption("Audience Voice needs ANTHROPIC_API_KEY in the app's Secrets.")
+        rk = recent_key(cid, dt.date.today().isoformat())
+        if "Last 10 uploads" in sections and not st.session_state.get(rk) and "ANTHROPIC_API_KEY" in CFG:
+            st.button("➕ Add comment decoding for the last 10 uploads (1–2 minutes)", key=f"addrecent::{cid}",
+                      on_click=lambda: st.session_state.__setitem__(rk, True))
         try:
             voices = voices_for(cid, rng[0], rng[1]) \
                 if st.session_state.get(voice_key(cid, rng[0], rng[1])) and "Audience Voice" in sections else {}
+            today = dt.date.today().isoformat()
+            rdec = {}
+            if "Last 10 uploads" in sections and st.session_state.get(recent_key(cid, today)):
+                try:
+                    rdec = decode_recent(cid, today)
+                except Exception:
+                    rdec = {}
             pdf_bytes = pdf_for(cid, rng[0], rng[1], json.dumps(voices) if voices else "",
-                                tuple(x for x in PDF_SECTIONS if x in sections), brand or "")
+                                tuple(x for x in PDF_SECTIONS if x in sections), brand or "",
+                                json.dumps(rdec) if rdec else "")
             safe_name = re.sub(r"[^A-Za-z0-9]+", "_", (info or {}).get("snippet", {}).get("title", cid))
             suffix = f"_for_{re.sub(r'[^A-Za-z0-9]+', '_', brand).strip('_')}" if brand.strip() else ""
             st.download_button("📄 Download PDF report" + (" (with Audience Voice)" if voices else ""), pdf_bytes,
@@ -655,6 +759,7 @@ def dashboard(row):
 
     yearly_section(row)
     formats_section(data)
+    recent_section(row)
 
     d1, d2 = st.columns(2)
     d1.download_button("Download daily data (CSV)", data["daily"].to_csv(index=False),

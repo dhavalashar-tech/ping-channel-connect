@@ -135,20 +135,23 @@ def _parse(text):
     return data
 
 
-def analyse(comments, channel_title, api_key, model=None):
-    if not comments:
-        raise ValueError("No viewer comments found on this channel's videos.")
+def call_claude(prompt, api_key, model=None, max_tokens=4000):
     resp = requests.post(
         API_URL,
         headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-        json={"model": model or DEFAULT_MODEL, "max_tokens": 4000,
-              "messages": [{"role": "user", "content": _build_prompt(channel_title, comments)}]},
-        timeout=180,
+        json={"model": model or DEFAULT_MODEL, "max_tokens": max_tokens,
+              "messages": [{"role": "user", "content": prompt}]},
+        timeout=240,
     )
     if resp.status_code != 200:
         raise RuntimeError(f"Claude API error {resp.status_code}: {resp.text[:300]}")
-    text = "".join(b.get("text", "") for b in resp.json().get("content", []) if b.get("type") == "text")
-    data = _parse(text)
+    return "".join(b.get("text", "") for b in resp.json().get("content", []) if b.get("type") == "text")
+
+
+def analyse(comments, channel_title, api_key, model=None):
+    if not comments:
+        raise ValueError("No viewer comments found on this channel's videos.")
+    data = _parse(call_claude(_build_prompt(channel_title, comments), api_key, model))
     data["stats"] = {
         "comments_read": len(comments),
         "videos": len({c["video"] for c in comments}),

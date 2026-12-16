@@ -264,7 +264,69 @@ SECTION_KEYS = {
     "Top cities": ["cities"],
     "Audience age & gender": ["demo", "demo_in"],
     "Shorts vs long-form": ["formats", "videos"],
+    "Last 10 uploads": ["recent", "recent_decode"],
 }
+
+
+def _recent(pdf, df, dec):
+    if pdf.get_y() > 70:
+        pdf.add_page()
+    _section(pdf, "Last 10 uploads: performance")
+    full = pdf.w - pdf.l_margin - pdf.r_margin
+    best_v = df.loc[df["views"].idxmax()]
+    best_e = df.loc[df["engagement_rate"].idxmax()]
+    _tiles(pdf, [("Avg engagement rate", f"{df['engagement_rate'].mean():.2f}%"),
+                 ("Avg % of video watched", f"{df['averageViewPercentage'].mean():.0f}%"),
+                 ("Total views", _n(df["views"].sum())),
+                 ("Subscribers gained", _n(df["subscribersGained"].sum()))])
+    pdf.set_font("Noto", size=8.5)
+    pdf.set_text_color(30, 30, 30)
+    pdf.multi_cell(0, 4.6, f"Most views: {best_v['title']} ({_n(best_v['views'])}). "
+                           f"Best engagement: {best_e['title']} ({best_e['engagement_rate']:.2f}%).",
+                   new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(2)
+    rows = [(i + 1, r["title"], str(r["published"])[5:], "Short" if r["format"] == "Short" else "Long",
+             _n(r["views"]), f"{r['averageViewPercentage']:.0f}%", _n(r["likes"]), _n(r["comments"]), _n(r["shares"]),
+             f"{r['engagement_rate']:.2f}%")
+            for i, (_, r) in enumerate(df.iterrows())]
+    _table(pdf, ["#", "Video", "Posted", "Type", "Views", "% viewed", "Likes", "Cmts", "Shares", "Engage."], rows,
+           [full * .04, full * .34, full * .07, full * .06, full * .1, full * .08, full * .08, full * .07, full * .07,
+            full * .09], ["L", "L", "L", "L", "R", "R", "R", "R", "R", "R"])
+    pdf.set_font("Noto", size=7.5)
+    pdf.set_text_color(*GREY)
+    pdf.multi_cell(0, 4, "Totals from upload until today. Engagement = (likes + comments + shares) / views. "
+                         "Very recent uploads may show low numbers until YouTube's data catches up (2-3 days).",
+                   new_x="LMARGIN", new_y="NEXT")
+    if not dec:
+        return
+    _section(pdf, "Last 10 uploads: comment decoding")
+    _bullets(pdf, "Takeaways", dec.get("takeaways", []))
+    titles = dict(zip(df["video"], df["title"]))
+    for v in dec.get("videos", []):
+        if pdf.get_y() > 245:
+            pdf.add_page()
+        sent = v.get("sentiment") or {}
+        head = titles.get(v.get("video"), v.get("video", ""))
+        if sent:
+            head += f"   ({sent.get('positive', 0)}% positive, {sent.get('negative', 0)}% negative)"
+        pdf.set_font("Noto", "B", 9)
+        pdf.set_text_color(*NAVY)
+        pdf.multi_cell(0, 5, head, new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("Noto", size=8.5)
+        pdf.set_text_color(40, 40, 40)
+        parts = [v.get("summary", "")]
+        if v.get("themes"):
+            parts.append("Themes: " + ", ".join(v["themes"]) + ".")
+        if v.get("questions"):
+            parts.append("Viewers ask: " + " / ".join(v["questions"]))
+        if v.get("standout_comment"):
+            parts.append(f"\u201c{v['standout_comment']}\u201d")
+        pdf.multi_cell(0, 4.6, " ".join(p for p in parts if p), new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(1.5)
+    pdf.set_font("Noto", size=7.5)
+    pdf.set_text_color(*GREY)
+    pdf.multi_cell(0, 4, f"AI summary of {dec.get('comments_read', 0)} top comments; quotes translated into English; "
+                         "percentages are approximate.", new_x="LMARGIN", new_y="NEXT")
 
 
 def _yearly_chart(y):
@@ -491,6 +553,9 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None, sections
     pdf.multi_cell(0, 4, "Source: YouTube Analytics API. Figures are YouTube's estimates for the period shown and "
                          "may differ slightly from YouTube Studio due to data processing delays (usually 2–3 days).")
     pdf.set_auto_page_break(True, margin=18)
+    rec = data.get("recent")
+    if rec is not None and not rec.empty:
+        _recent(pdf, rec.reset_index(drop=True), data.get("recent_decode"))
     if voice:
         if "summary" in voice:            # a single analysis
             _voice(pdf, voice)

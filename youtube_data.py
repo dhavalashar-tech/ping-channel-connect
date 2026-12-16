@@ -83,3 +83,17 @@ def video_format(detail):
     if secs is not None and secs <= SHORTS_MAX_SECONDS:
         return "Short"
     return "Long-form"
+
+
+def latest_uploads(creds, channel_id, n=10):
+    """The channel's n most recent uploads: [{"video", "published"}], newest first."""
+    ch = _yt(creds).channels().list(part="contentDetails", id=channel_id).execute().get("items", [])
+    if not ch:
+        return []
+    uploads = ch[0]["contentDetails"]["relatedPlaylists"]["uploads"]
+    items = _yt(creds).playlistItems().list(part="contentDetails", playlistId=uploads,
+                                            maxResults=min(50, n * 2)).execute().get("items", [])
+    vids = [{"video": it["contentDetails"]["videoId"],
+             "published": it["contentDetails"].get("videoPublishedAt", "")[:10]} for it in items]
+    vids.sort(key=lambda v: v["published"], reverse=True)
+    return vids[:n]
