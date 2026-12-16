@@ -25,12 +25,14 @@ from googleapiclient.errors import HttpError
 import db
 import recent
 import report
+import theme
 import usp
 import voice
 import google_oauth as go
 import youtube_data as yd
 
 st.set_page_config(page_title="Ping Channel Connect", page_icon="📊", layout="wide")
+theme.apply()
 
 CFG = st.secrets
 BASE_URL = CFG["APP_BASE_URL"].rstrip("/")
@@ -109,12 +111,19 @@ def fmt_secs(v):
 
 # ------------------------------------------------------------------ owner side
 def owner_page(token):
-    st.title("Connect your YouTube channel to Ping Network")
+    theme.topbar("Secure · Read-only")
     inv = db.get_invite(token)
     if not db.invite_usable(inv):
         st.error("This link has expired or has already been used. Please ask your Ping Network contact for a new one.")
         return
     include_rev = bool(inv["include_revenue"])
+    st.markdown("# Connect your YouTube channel to Ping Network")
+    theme.hero("Read-only access, removable any time",
+               "Ping Network will only <b>view</b> your channel's analytics to prepare brand pitches. "
+               "We can't upload, edit, delete, comment or change anything.", "🔒")
+    theme.steps([("1 · Continue with Google", "Use the Google account that owns this channel."),
+                 ("2 · Pick this channel", "If you manage several channels, choose the one below."),
+                 ("3 · Tick all boxes & Allow", "That's it — you can close the page afterwards.")])
     st.markdown(
         f"""
 Ping Network is asking for **read-only** access to channel **`{inv['channel_id']}`**.
@@ -124,9 +133,6 @@ Ping Network is asking for **read-only** access to channel **`{inv['channel_id']
 
 **What we can't do:** upload, edit, delete, comment or change any setting on your channel.
 
-**How:** click the button, sign in with the Google account that **owns this channel** (if you have several channels,
-pick this one), tick all the boxes and click **Allow**.
-
 You can remove access any time at [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
 """
     )
@@ -134,7 +140,7 @@ You can remove access any time at [myaccount.google.com/permissions](https://mya
 
 
 def handle_callback(qp):
-    st.title("Ping Network · Channel connection")
+    theme.topbar("Channel connection")
     token = qp.get("state", "")
     inv = db.get_invite(token)
     if not db.invite_usable(inv):
@@ -190,6 +196,9 @@ def handle_callback(qp):
         db.encrypt(tok["refresh_token"]),
     )
     db.use_invite(token)
+    theme.channel_card(match["snippet"]["title"],
+                       match["snippet"].get("thumbnails", {}).get("default", {}).get("url", ""),
+                       match["snippet"].get("customUrl", ""), "Read-only access shared with Ping Network")
     st.success(f"✅ **{match['snippet']['title']}** is now connected to Ping Network. You can close this page.")
     if go.YTA_MONETARY not in granted and inv["include_revenue"]:
         st.info("Revenue access was not shared. Ping Network will see views and audience data only.")
@@ -199,7 +208,10 @@ def handle_callback(qp):
 def team_login():
     if st.session_state.get("authed"):
         return True
-    st.title("Ping Channel Connect")
+    theme.topbar("Team")
+    theme.hero("Ping Channel Connect",
+               "Real YouTube Analytics for brand pitches — audience age, gender & cities, watch time, "
+               "traffic, revenue and AI comment insights, in one PDF.", "📊")
     pw = st.text_input("Team password", type="password")
     if pw:
         if hmac.compare_digest(pw, CFG["TEAM_PASSWORD"]):
@@ -497,7 +509,7 @@ def render_voice(v):
 
 def voice_section(row, rng):
     st.divider()
-    st.subheader("🗣️ Audience Voice — what viewers are saying")
+    theme.section("Audience Voice", "🗣️", "What viewers are saying in the comments")
     vkey = voice_key(row["channel_id"], rng[0], rng[1])
     if "ANTHROPIC_API_KEY" not in CFG:
         st.info("To switch this on, add ANTHROPIC_API_KEY to the app's Secrets "
@@ -542,8 +554,20 @@ def video_table(df):
                                 "Views": st.column_config.NumberColumn(format="localized")})
 
 
+def nice_table(df, key, label, namer):
+    """Readable names, % share and watch hours instead of raw API columns."""
+    if df is None or df.empty or key not in df:
+        return df
+    total = df["views"].sum() or 1
+    out = pd.DataFrame({label: df[key].map(namer), "Views": df["views"].astype(int),
+                        "Share": (df["views"] / total).map("{:.1%}".format)})
+    if "estimatedMinutesWatched" in df:
+        out["Watch hrs"] = (df["estimatedMinutesWatched"] / 60).round(0).astype(int)
+    return out
+
+
 def yearly_section(row):
-    st.markdown("**📅 12-month trend (last 12 full months)**")
+    theme.section("12-month trend", "📅", "Last 12 full months of watch time")
     try:
         y = load_yearly(row["channel_id"])
     except Exception as e:
@@ -562,8 +586,17 @@ def yearly_section(row):
              delta_color="off")
     b.metric("Quietest month", low["Month"], f"{low['watch_hours'] / avg - 1:+.0%} vs average", delta_color="off")
     c.metric("Best months to pitch", ", ".join(pd.to_datetime(top["month"]).dt.strftime("%b")))
-    chart = y.set_index(pd.to_datetime(y["month"]))[["watch_hours"]].rename(columns={"watch_hours": "Watch hours"})
-    st.bar_chart(chart)
+    import altair as alt
+    cd = pd.DataFrame({"Month": y["Month"], "Watch hours": y["watch_hours"].round(0),
+                       "Peak": y.index.isin(top.index)})
+    st.altair_chart(
+        alt.Chart(cd).mark_bar(cornerRadiusTopLeft=6, cornerRadiusTopRight=6, size=34).encode(
+            x=alt.X("Month:N", sort=None, title=None, axis=alt.Axis(labelAngle=0)),
+            y=alt.Y("Watch hours:Q", title="Watch hours"),
+            color=alt.condition("datum.Peak", alt.value(theme.CORAL), alt.value(theme.NAVY)),
+            tooltip=["Month", alt.Tooltip("Watch hours:Q", format=",.0f")]).properties(height=280),
+        use_container_width=True)
+    st.caption("Coral bars = top 3 months.")
     with st.expander("Monthly numbers"):
         st.dataframe(pd.DataFrame({"Month": y["Month"], "Views": y["views"],
                                    "Watch hours": y["watch_hours"].round(0).astype(int),
@@ -658,7 +691,7 @@ def usp_section(row):
 
 def recent_section(row):
     st.divider()
-    st.subheader("🆕 Last 10 uploads — performance & comment decoding")
+    theme.section("Last 10 uploads", "🆕", "Performance & comment decoding")
     cid, today = row["channel_id"], dt.date.today().isoformat()
     try:
         df = load_recent(cid, today)
@@ -721,7 +754,7 @@ def recent_section(row):
 
 
 def formats_section(data):
-    st.markdown("**Shorts vs long-form**")
+    theme.section("Shorts vs long-form", "🎬", "Which format brings the views")
     fm = data.get("formats")
     if fm is not None and not fm.empty:
         total = fm["views"].sum() or 1
@@ -820,7 +853,9 @@ def dashboard(row):
 
     if info:
         stats = info.get("statistics", {})
-        st.markdown(f"### {info['snippet']['title']}")
+        sn = info["snippet"]
+        theme.channel_card(sn["title"], sn.get("thumbnails", {}).get("default", {}).get("url", ""),
+                           " · ".join(x for x in [sn.get("customUrl", ""), sn.get("country", "")] if x))
         a, b, c = st.columns(3)
         a.metric("Subscribers (lifetime)", fmt_int(stats.get("subscriberCount")))
         b.metric("Views (lifetime)", fmt_int(stats.get("viewCount")))
@@ -828,7 +863,7 @@ def dashboard(row):
         summary_box(row, data, rng)
         usp_section(row)
 
-    st.markdown(f"#### {rng[0]:%d %b %Y} – {rng[1]:%d %b %Y}")
+    theme.section("Performance in this period", "📈", f"{rng[0]:%d %b %Y} – {rng[1]:%d %b %Y}")
     t = data["totals"]
     if not t.empty:
         r = t.iloc[0]
@@ -857,16 +892,20 @@ def dashboard(row):
     if not daily.empty:
         daily = daily.set_index("day")
         st.markdown("**Daily views**")
-        st.line_chart(daily["views"])
+        st.line_chart(daily["views"], color=theme.NAVY)
         st.markdown("**Daily subscribers gained vs lost**")
-        st.bar_chart(daily[["subscribersGained", "subscribersLost"]])
+        st.bar_chart(daily[["subscribersGained", "subscribersLost"]].rename(
+            columns={"subscribersGained": "Gained", "subscribersLost": "Lost"}), color=[theme.GREEN, theme.CORAL])
 
+    theme.section("Audience & reach", "🌍", "Where viewers come from and who they are")
     left, right = st.columns(2)
     with left:
         st.markdown("**Traffic sources**")
-        st.dataframe(data["traffic"], hide_index=True, width="stretch")
+        st.dataframe(nice_table(data["traffic"], "insightTrafficSourceType", "Source",
+                                lambda k: report.TRAFFIC_NAMES.get(k, str(k).replace("_", " ").title())),
+                     hide_index=True, width="stretch")
         st.markdown("**Top countries**")
-        st.dataframe(data["geo"], hide_index=True, width="stretch")
+        st.dataframe(nice_table(data["geo"], "country", "Country", report._country), hide_index=True, width="stretch")
         cities = data.get("cities")
         if cities is not None and not cities.empty:
             st.markdown("**Top cities**")
@@ -884,7 +923,7 @@ def dashboard(row):
         demo = data["demo_in"] if which == "India only" else data["demo"]
         if not demo.empty:
             piv = demo.pivot(index="ageGroup", columns="gender", values="viewerPercentage").fillna(0)
-            st.bar_chart(piv)
+            st.bar_chart(piv, color=[{"female": theme.CORAL, "male": theme.NAVY}.get(c, "#A8B1C7") for c in piv.columns])
             g = demo.groupby("gender")["viewerPercentage"].sum()
             st.caption(" · ".join(f"{k.replace('user_specified', 'other').title()}: {v:.0f}%" for k, v in g.items()))
         else:
@@ -951,7 +990,7 @@ def team_app():
     if not team_login():
         return
     st.sidebar.text_input("Your name", key="me", help="Saved as 'Added by' on channels you add")
-    st.title("📊 Ping Channel Connect")
+    theme.topbar("Team workspace")
     tab1, tab2 = st.tabs(["Channels", "Add channel"])
     with tab1:
         channels_tab()

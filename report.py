@@ -20,11 +20,11 @@ except ImportError:      # names fall back to the short list below
 _HERE = os.path.dirname(os.path.abspath(__file__))
 FONT_DIR = os.path.join(_HERE, "fonts") if os.path.isdir(os.path.join(_HERE, "fonts")) else _HERE
 
-NAVY = (31, 58, 95)
-ACCENT = (228, 87, 46)
+NAVY = (22, 44, 145)      # Kaaching / PING navy
+ACCENT = (239, 114, 86)   # Kaaching coral
 GREY = (110, 117, 128)
-LIGHT = (243, 245, 248)
-LINE = (222, 226, 232)
+LIGHT = (236, 245, 253)
+LINE = (227, 233, 243)
 
 TRAFFIC_NAMES = {
     "YT_SEARCH": "YouTube search", "RELATED_VIDEO": "Suggested videos", "SUBSCRIBER": "Browse features (home, subscriptions)",
@@ -178,7 +178,7 @@ def _chart(daily, column, title, color, money=False):
     y = daily[column]
     ax.plot(x, y, color=[c / 255 for c in color], linewidth=1.8)
     ax.fill_between(x, y, color=[c / 255 for c in color], alpha=0.12)
-    ax.set_title(title, loc="left", fontsize=10, color="#1F3A5F", fontweight="bold")
+    ax.set_title(title, loc="left", fontsize=10, color="#1D318A", fontweight="bold")
     for s in ("top", "right"):
         ax.spines[s].set_visible(False)
     ax.spines["left"].set_color("#cccccc")
@@ -403,7 +403,7 @@ def _yearly_chart(y):
     fig, ax = plt.subplots(figsize=(8, 2.8), dpi=160)
     ax.bar(x.dt.strftime("%b %y"), hrs, color=colors, width=0.7)
     ax.set_title("Monthly watch time (hours) — peak months highlighted", loc="left", fontsize=10,
-                 color="#1F3A5F", fontweight="bold")
+                 color="#1D318A", fontweight="bold")
     for sp in ("top", "right"):
         ax.spines[sp].set_visible(False)
     ax.spines["left"].set_color("#cccccc")
