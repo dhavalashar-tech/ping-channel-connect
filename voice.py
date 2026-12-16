@@ -103,7 +103,10 @@ def _build_prompt(channel_title, comments):
         "questions": ["recurring questions viewers ask (max 6)"],
         "content_requests": ["videos/topics viewers ask for (max 6)"],
         "complaints": ["recurring complaints or criticism (max 5)"],
-        "brand_signals": ["products, brands, places, interests or buying intent mentioned - useful for brand pitches (max 6)"],
+        "brand_signals": ["commercial products, ingredients, appliances, brands or clear purchase intent viewers "
+                          "mention, each with a short note on what they said (max 6)"],
+        "brand_categories": ["product categories a brand could sell to this audience, e.g. 'Spices & masalas', "
+                             "'Kitchen appliances' (3-6, based on the content and the comments)"],
         "unanswered_highlights": [{"comment": "comment in English", "likes": "int",
                                    "why": "why the channel should reply"}],
     }
@@ -116,6 +119,10 @@ def _build_prompt(channel_title, comments):
         "Return ONLY a JSON object with exactly this structure (no markdown, no extra text):\n"
         f"{json.dumps(schema, indent=1)}\n\n"
         "Rules: write everything in English (translate quotes). 3-6 themes, ordered by share. "
+        "brand_signals: ONLY things a brand could sell or sponsor - products, ingredients, appliances, tools, "
+        "brands, or viewers asking where to buy / which brand to use. Leave out compliments about the creator's "
+        "looks, clothes, voice or personality and one-off personal remarks. Summary and themes: factual and "
+        "grounded, no marketing hype. "
         "Sentiment must add up to 100. unanswered_highlights: up to 5 comments with owner_replied=no "
         "that most deserve a reply. Use empty lists when nothing fits. Be specific, not generic.\n\n"
         "COMMENTS:\n" + "\n".join(lines)
@@ -127,7 +134,8 @@ def _parse(text):
     if not m:
         raise ValueError("AI response had no JSON")
     data = json.loads(m.group(0))
-    for k in ("themes", "questions", "content_requests", "complaints", "brand_signals", "unanswered_highlights"):
+    for k in ("themes", "questions", "content_requests", "complaints", "brand_signals", "brand_categories",
+              "unanswered_highlights"):
         data.setdefault(k, [])
     data.setdefault("sentiment", {})
     data.setdefault("summary", "")

@@ -339,7 +339,7 @@ def load_all(channel_id, start, end):
 @st.cache_data(ttl=3 * 3600, show_spinner="Fetching the last 10 uploads…")
 def load_recent(channel_id, day):
     """day (today's date) is in the cache key so the list refreshes daily."""
-    return recent.performance(creds_for(db.get_channel(channel_id)), channel_id, 10)
+    return recent.performance(creds_for(db.get_channel(channel_id)), channel_id)
 
 
 @st.cache_data(ttl=86400, show_spinner="Reading comments on the last 10 uploads and asking AI… (1–2 minutes)")
@@ -441,7 +441,7 @@ PDF_DEFAULT = [x for x in PDF_SECTIONS if x != "Revenue"]   # creator earnings a
 
 @st.cache_data(ttl=3600, show_spinner="Building PDF report…")
 def pdf_for(channel_id, start, end, voice_json="", sections=tuple(PDF_DEFAULT), prepared_for="", recent_json="",
-            usp_json=""):
+            usp_json="", mode="pitch", contact_email="", booking_link=""):
     """All arguments are part of the cache key, so the PDF is rebuilt whenever any of them changes."""
     data, _ = load_all(channel_id, start, end)
     data = dict(data)
@@ -466,7 +466,8 @@ def pdf_for(channel_id, start, end, voice_json="", sections=tuple(PDF_DEFAULT), 
             pass
     v = json.loads(voice_json) if voice_json and "Audience Voice" in sections else None
     return report.build_pdf(data, start, end, voice=v or None, sections=list(sections),
-                            prepared_for=prepared_for.strip())
+                            prepared_for=prepared_for.strip(), mode=mode,
+                            contact_email=contact_email.strip(), booking_link=booking_link.strip())
 
 
 def md(text):
@@ -595,7 +596,7 @@ def yearly_section(row):
             y=alt.Y("Watch hours:Q", title="Watch hours"),
             color=alt.condition("datum.Peak", alt.value(theme.CORAL), alt.value(theme.NAVY)),
             tooltip=["Month", alt.Tooltip("Watch hours:Q", format=",.0f")]).properties(height=280),
-        use_container_width=True)
+        width="stretch")
     st.caption("Coral bars = top 3 months.")
     with st.expander("Monthly numbers"):
         st.dataframe(pd.DataFrame({"Month": y["Month"], "Views": y["views"],
@@ -643,7 +644,7 @@ def usp_section(row):
             total = fm["views"].sum() or 1
             cols = st.columns(len(fm))
             for col, (_, r) in zip(cols, fm.iterrows()):
-                col.metric(f"Lifetime {FORMAT_LABELS.get(str(r.iloc[0]).upper().replace('_', ''), str(r.iloc[0]).title())} views",
+                col.metric(f"Lifetime {report._format_name(r.iloc[0])} views",
                            fmt_int(r["views"]), f"{r['views'] / total:.0%} · {fmt_int(r['subscribersGained'])} subs",
                            delta_color="off")
         uk = usp_key(cid, week)
@@ -685,8 +686,7 @@ def usp_section(row):
                 "Link": "https://youtu.be/" + top["video"]}).head(10), hide_index=True, width="stretch",
                 column_config={"Link": st.column_config.LinkColumn("Link", display_text="Open"),
                                "Views": st.column_config.NumberColumn(format="localized")})
-        st.caption("Lifetime figures from YouTube Analytics. The USP is AI-generated from those figures and video titles; "
-                   "content types are AI groupings.")
+        st.caption("Lifetime figures from YouTube Analytics.")
 
 
 def recent_section(row):
@@ -701,15 +701,19 @@ def recent_section(row):
     if df.empty:
         st.caption("No uploads found.")
         return
+    df = recent.latest(df)
+    proc = df["processing"] if "processing" in df else pd.Series(False, index=df.index)
+    ready = df[~proc] if (~proc).any() else df
     a, b, c, d = st.columns(4)
-    a.metric("Avg engagement rate", f"{df['engagement_rate'].mean():.2f}%")
-    best_v = df.loc[df["views"].idxmax()]
-    best_e = df.loc[df["engagement_rate"].idxmax()]
+    a.metric("Avg engagement rate", f"{ready['engagement_rate'].mean():.2f}%")
+    best_v = ready.loc[ready["views"].idxmax()]
+    best_e = ready.loc[ready["engagement_rate"].idxmax()]
     b.metric("Most views", fmt_int(best_v["views"]), best_v["title"][:40], delta_color="off")
     c.metric("Best engagement", f"{best_e['engagement_rate']:.2f}%", best_e["title"][:40], delta_color="off")
-    d.metric("Avg % of video watched", f"{df['averageViewPercentage'].mean():.0f}%")
+    d.metric("Avg % of video watched", f"{ready['averageViewPercentage'].mean():.0f}%")
     st.dataframe(pd.DataFrame({
-        "Video": df["title"], "Published": df["published"], "Format": df["format"],
+        "Video": df["title"], "Status": proc.map({True: "⏳ Processing", False: "✅"}),
+        "Published": df["published"], "Format": df["format"],
         "Length": df["length"].map(fmt_secs), "Views": df["views"].astype(int),
         "Watch hrs": df["watch_hours"].round(0).astype(int),
         "Avg % viewed": df["averageViewPercentage"].round(0).astype(int).astype(str) + "%",
@@ -719,7 +723,8 @@ def recent_section(row):
         column_config={"Link": st.column_config.LinkColumn("Link", display_text="Open"),
                        "Views": st.column_config.NumberColumn(format="localized")})
     st.caption("Figures are each video's totals from upload until today. Engagement = (likes + comments + shares) ÷ views. "
-               "Videos from the last 2–3 days may show low numbers until YouTube catches up.")
+               "⏳ Processing = uploaded in the last 3 days; YouTube hasn't caught up yet, so these are left out of the "
+               "averages. The Brand Pitch PDF shows the last 10 settled uploads instead.")
 
     rk = recent_key(cid, today)
     if "ANTHROPIC_API_KEY" not in CFG:
@@ -750,7 +755,7 @@ def recent_section(row):
                 st.markdown("**Viewers ask:** " + md(" · ".join(v["questions"])))
             if v.get("standout_comment"):
                 st.markdown(f"> {md(v['standout_comment'])}")
-    st.caption(f"AI summary of {dec.get('comments_read', 0)} top comments across these uploads; treat percentages as approximate.")
+    st.caption(f"From {dec.get('comments_read', 0)} top comments across these uploads; percentages are approximate.")
 
 
 def formats_section(data):
@@ -760,7 +765,7 @@ def formats_section(data):
         total = fm["views"].sum() or 1
         cols = st.columns(len(fm))
         for col, (_, r) in zip(cols, fm.iterrows()):
-            col.metric(f"{FORMAT_LABELS.get(str(r.iloc[0]).upper().replace('_', ''), str(r.iloc[0]).title())} views",
+            col.metric(f"{report._format_name(r.iloc[0])} views",
                        fmt_int(r["views"]), f"{r['views'] / total:.0%} of all views", delta_color="off")
     vids = data["videos"]
     if vids.empty:
@@ -801,10 +806,23 @@ def dashboard(row):
         return
 
     info = data["info"]
-    with st.expander("📄 PDF report — choose sections & brand", expanded=False):
+    with st.expander("📄 PDF report — choose type, sections & brand", expanded=False):
         cid = row["channel_id"]
+        kind = st.radio("Report type", ["🤝 Brand Pitch — send to brands", "🩺 Diagnosis — internal audit"],
+                        key=f"mode::{cid}", horizontal=True,
+                        help="Brand Pitch leaves out complaints, unanswered comments, reply rate, watch-outs and "
+                             "uploads still processing, and ends with brand categories, formats and your contact. "
+                             "Diagnosis keeps everything.")
+        mode = "diagnosis" if kind.startswith("🩺") else "pitch"
         brand = st.text_input("Prepared for (brand name, optional)", key=f"brand::{cid}",
                               placeholder="e.g. Tata Sampann")
+        contact_email, booking_link = "", ""
+        if mode == "pitch":
+            c1, c2 = st.columns(2)
+            contact_email = c1.text_input("Contact email on the last page", key=f"cemail::{cid}",
+                                          placeholder="you@pingnetwork.in")
+            booking_link = c2.text_input("Booking link (optional)", key=f"cbook::{cid}",
+                                         placeholder="e.g. calendly.com/ping")
         sections = st.multiselect("Sections to include", PDF_SECTIONS, default=PDF_DEFAULT, key=f"sec::{cid}",
                                   help="Revenue is off by default because creator earnings usually aren't shared with brands.")
         st.caption("The date range above applies to every section except the 12-month trend.")
@@ -842,12 +860,14 @@ def dashboard(row):
                     ures = {}
             pdf_bytes = pdf_for(cid, rng[0], rng[1], json.dumps(voices) if voices else "",
                                 tuple(x for x in PDF_SECTIONS if x in sections), brand or "",
-                                json.dumps(rdec) if rdec else "", json.dumps(ures) if ures else "")
+                                json.dumps(rdec) if rdec else "", json.dumps(ures) if ures else "",
+                                mode, contact_email or "", booking_link or "")
             safe_name = re.sub(r"[^A-Za-z0-9]+", "_", (info or {}).get("snippet", {}).get("title", cid))
             suffix = f"_for_{re.sub(r'[^A-Za-z0-9]+', '_', brand).strip('_')}" if brand.strip() else ""
-            st.download_button("📄 Download PDF report" + (" (with Audience Voice)" if voices else ""), pdf_bytes,
+            label = "Brand Pitch" if mode == "pitch" else "Diagnosis"
+            st.download_button(f"📄 Download {label} PDF" + (" (with Audience Voice)" if voices else ""), pdf_bytes,
                                type="primary", mime="application/pdf",
-                               file_name=f"{safe_name}_Ping_report{suffix}_{rng[0]:%d%b}-{rng[1]:%d%b%Y}.pdf")
+                               file_name=f"{safe_name}_{label.replace(' ', '_')}{suffix}_{rng[0]:%d%b}-{rng[1]:%d%b%Y}.pdf")
         except Exception as e:
             st.caption(f"PDF report unavailable: {e}")
 

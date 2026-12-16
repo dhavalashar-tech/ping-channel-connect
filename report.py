@@ -65,6 +65,30 @@ def _n(v):
         return "–"
 
 
+def _pl(n, word, plural=None):
+    """1 like / 2 likes."""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        n = 0
+    return f"{n:,} {word if n == 1 else (plural or word + 's')}"
+
+
+def _age(label):
+    """'age65-' -> '65+', 'age25-34' -> '25-34'."""
+    t = str(label).replace("age", "")
+    return t[:-1] + "+" if t.endswith("-") else t
+
+
+FORMAT_NAMES = {"shorts": "Shorts", "videoondemand": "Long-form", "livestream": "Live streams", "story": "Stories"}
+
+
+def _format_name(v):
+    """creatorContentType value -> readable name (older uploads come back as 'unspecified')."""
+    k = str(v).lower().replace("_", "").replace(" ", "")
+    return FORMAT_NAMES.get(k, "Other / older uploads")
+
+
 def _dur(v):
     try:
         v = int(v)
@@ -151,7 +175,7 @@ def _fit(pdf, text, width):
     return text + "…"
 
 
-def _table(pdf, headers, rows, widths, aligns):
+def _table_head(pdf, headers, widths, aligns):
     pdf.set_font("Noto", "B", 8)
     pdf.set_fill_color(*NAVY)
     pdf.set_text_color(255, 255, 255)
@@ -160,16 +184,35 @@ def _table(pdf, headers, rows, widths, aligns):
     pdf.ln()
     pdf.set_font("Noto", size=8)
     pdf.set_text_color(40, 40, 40)
-    pdf.set_draw_color(*LINE)
-    pdf.set_line_width(0.2)
+
+
+def _table(pdf, headers, rows, widths, aligns, wrap=()):
+    """Table with zebra rows. Columns listed in `wrap` (by index) wrap onto several lines; others are clipped."""
+    _table_head(pdf, headers, widths, aligns)
+    line_h = 4.4
     for i, row in enumerate(rows):
-        if pdf.get_y() > 270:
+        lines = 1
+        for j in wrap:
+            n = len(pdf.multi_cell(widths[j] - 3, line_h, str(row[j]), dry_run=True, output="LINES"))
+            lines = max(lines, n)
+        h = max(6.5, lines * line_h + 2.2)
+        if pdf.get_y() + h > 272:
             pdf.add_page()
-        fill = i % 2 == 1
-        pdf.set_fill_color(*LIGHT)
-        for val, w, a in zip(row, widths, aligns):
-            pdf.cell(w, 6.5, " " + _fit(pdf, val, w - 3) + " ", fill=fill, align=a)
-        pdf.ln()
+            _table_head(pdf, headers, widths, aligns)
+        x0, y0 = pdf.l_margin, pdf.get_y()
+        if i % 2 == 1:
+            pdf.set_fill_color(*LIGHT)
+            pdf.rect(x0, y0, sum(widths), h, style="F")
+        x = x0
+        for j, (val, w, a) in enumerate(zip(row, widths, aligns)):
+            if j in wrap:
+                pdf.set_xy(x + 1.5, y0 + 1.1)
+                pdf.multi_cell(w - 3, line_h, str(val), align="L", new_x="RIGHT", new_y="TOP")
+            else:
+                pdf.set_xy(x, y0 + (h - 6.5) / 2)
+                pdf.cell(w, 6.5, " " + _fit(pdf, val, w - 3) + " ", align=a)
+            x += w
+        pdf.set_xy(x0, y0 + h)
 
 
 def _chart(daily, column, title, color, money=False):
@@ -214,16 +257,17 @@ def _bullets(pdf, title, items):
     pdf.ln(1.5)
 
 
-def _voice(pdf, v, label=""):
+def _voice(pdf, v, label="", pitch=False):
     pdf.add_page()
     _section(pdf, "Audience Voice: what viewers are saying" + (f" ({label})" if label else ""))
     st = v.get("stats", {})
     pdf.set_font("Noto", size=8)
     pdf.set_text_color(*GREY)
-    pdf.multi_cell(0, 4.5, f"Based on {st.get('comments_read', 0):,} of the most relevant comments across "
-                           f"{st.get('videos', 0)} top videos in this period. The channel replied to "
-                           f"{st.get('reply_rate', 0)}% of them. {v.get('languages', '')}",
-                   new_x="LMARGIN", new_y="NEXT")
+    basis = (f"Based on {st.get('comments_read', 0):,} of the most relevant comments across "
+             f"{_pl(st.get('videos', 0), 'top video')} in this period.")
+    if not pitch:
+        basis += f" The channel replied to {st.get('reply_rate', 0)}% of them."
+    pdf.multi_cell(0, 4.5, f"{basis} {v.get('languages', '')}".strip(), new_x="LMARGIN", new_y="NEXT")
     pdf.ln(2)
     pdf.set_font("Noto", size=9.5)
     pdf.set_text_color(30, 30, 30)
@@ -239,19 +283,21 @@ def _voice(pdf, v, label=""):
         full = pdf.w - pdf.l_margin - pdf.r_margin
         _table(pdf, ["Theme", "Share", "What people say"],
                [(t.get("theme", ""), f"{t.get('share_pct', '')}%", t.get("summary", "")) for t in themes],
-               [full * .26, full * .1, full * .64], ["L", "R", "L"])
+               [full * .26, full * .1, full * .64], ["L", "R", "L"], wrap=(0, 2))
         pdf.ln(3)
     _bullets(pdf, "Questions viewers ask", v.get("questions", []))
     _bullets(pdf, "Videos viewers are asking for", v.get("content_requests", []))
-    _bullets(pdf, "Complaints", v.get("complaints", []))
-    _bullets(pdf, "Brand signals (products, interests, buying intent)", v.get("brand_signals", []))
-    _bullets(pdf, "Unanswered comments worth replying to",
-             [f"\u201c{u.get('comment', '')}\u201d ({u.get('likes', 0)} likes). {u.get('why', '')}"
-              for u in v.get("unanswered_highlights", [])])
+    if not pitch:
+        _bullets(pdf, "Complaints", v.get("complaints", []))
+    _bullets(pdf, "Brand signals (products and buying intent)", v.get("brand_signals", []))
+    if not pitch:
+        _bullets(pdf, "Unanswered comments worth replying to",
+                 [f"\u201c{u.get('comment', '')}\u201d ({_pl(u.get('likes', 0), 'like')}). {u.get('why', '')}"
+                  for u in v.get("unanswered_highlights", [])])
     pdf.set_font("Noto", size=7.5)
     pdf.set_text_color(*GREY)
-    pdf.multi_cell(0, 4, "Comment analysis is AI-generated from a sample of top comments and quotes are translated "
-                         "into English; treat percentages as approximate.", new_x="LMARGIN", new_y="NEXT")
+    pdf.multi_cell(0, 4, "Quotes are translated into English; percentages are approximate.",
+                   new_x="LMARGIN", new_y="NEXT")
 
 
 SECTION_KEYS = {
@@ -269,7 +315,7 @@ SECTION_KEYS = {
 }
 
 
-def _usp(pdf, life, u):
+def _usp(pdf, life, u, pitch=False):
     full = pdf.w - pdf.l_margin - pdf.r_margin
     _section(pdf, f"Creator USP (lifetime, since {life.get('since', '')[:4]})")
     if u and u.get("usp"):
@@ -285,9 +331,8 @@ def _usp(pdf, life, u):
         pdf.ln(3)
     fm = life.get("formats")
     if fm is not None and not fm.empty:
-        names = {"SHORTS": "Shorts", "VIDEOONDEMAND": "Long-form", "LIVESTREAM": "Live", "STORY": "Stories"}
         total = fm["views"].sum() or 1
-        _tiles(pdf, [(f"Lifetime {names.get(str(r.iloc[0]).upper().replace('_', ''), str(r.iloc[0]).title())} views",
+        _tiles(pdf, [(f"Lifetime {_format_name(r.iloc[0])} views",
                       f"{_n(r['views'])} ({r['views'] / total:.0%})") for _, r in fm.head(4).iterrows()],
                per_row=min(4, len(fm)))
     if u:
@@ -314,7 +359,8 @@ def _usp(pdf, life, u):
         if u.get("formats"):
             _bullets(pdf, "Shorts vs long-form", [u["formats"]])
         _bullets(pdf, "Best fit for brands", u.get("best_for_brands", []))
-        _bullets(pdf, "Watch-outs", u.get("watch_outs", []))
+        if not pitch:
+            _bullets(pdf, "Watch-outs", u.get("watch_outs", []))
     top = life.get("top")
     if top is not None and not top.empty:
         if pdf.get_y() > 215:
@@ -330,19 +376,26 @@ def _usp(pdf, life, u):
                ["L", "L", "L", "L", "R", "R", "R", "R"])
     pdf.set_font("Noto", size=7.5)
     pdf.set_text_color(*GREY)
-    pdf.multi_cell(0, 4, "Lifetime figures from YouTube Analytics. USP, strengths and content types are AI-generated "
-                         "from these figures and video titles.", new_x="LMARGIN", new_y="NEXT")
+    pdf.multi_cell(0, 4, "Lifetime figures from YouTube Analytics.", new_x="LMARGIN", new_y="NEXT")
 
 
-def _recent(pdf, df, dec):
+def _recent(pdf, df, dec, pitch=False):
+    """Diagnosis: latest 10 uploads, very new ones labelled 'Processing' and left out of averages.
+    Pitch: the last 10 uploads older than 3 days, so no rows of zeros."""
+    import recent as _rc
+    df = (_rc.settled(df) if pitch else _rc.latest(df)).reset_index(drop=True)
+    if df.empty:
+        return
+    proc = df["processing"] if "processing" in df else pd.Series(False, index=df.index)
+    ready = df[~proc] if (~proc).any() else df
     if pdf.get_y() > 70:
         pdf.add_page()
-    _section(pdf, "Last 10 uploads: performance")
+    _section(pdf, f"Last {len(df)} uploads: performance")
     full = pdf.w - pdf.l_margin - pdf.r_margin
-    best_v = df.loc[df["views"].idxmax()]
-    best_e = df.loc[df["engagement_rate"].idxmax()]
-    _tiles(pdf, [("Avg engagement rate", f"{df['engagement_rate'].mean():.2f}%"),
-                 ("Avg % of video watched", f"{df['averageViewPercentage'].mean():.0f}%"),
+    best_v = ready.loc[ready["views"].idxmax()]
+    best_e = ready.loc[ready["engagement_rate"].idxmax()]
+    _tiles(pdf, [("Avg engagement rate", f"{ready['engagement_rate'].mean():.2f}%"),
+                 ("Avg % of video watched", f"{ready['averageViewPercentage'].mean():.0f}%"),
                  ("Total views", _n(df["views"].sum())),
                  ("Subscribers gained", _n(df["subscribersGained"].sum()))])
     pdf.set_font("Noto", size=8.5)
@@ -351,30 +404,44 @@ def _recent(pdf, df, dec):
                            f"Best engagement: {best_e['title']} ({best_e['engagement_rate']:.2f}%).",
                    new_x="LMARGIN", new_y="NEXT")
     pdf.ln(2)
-    rows = [(i + 1, r["title"], str(r["published"])[5:], "Short" if r["format"] == "Short" else "Long",
-             _n(r["views"]), f"{r['averageViewPercentage']:.0f}%", _n(r["likes"]), _n(r["comments"]), _n(r["shares"]),
-             f"{r['engagement_rate']:.2f}%")
-            for i, (_, r) in enumerate(df.iterrows())]
+
+    def cells(r, p):
+        if p:
+            return ["Processing", "–", "–", "–", "–", "–"]
+        return [_n(r["views"]), f"{r['averageViewPercentage']:.0f}%", _n(r["likes"]), _n(r["comments"]),
+                _n(r["shares"]), f"{r['engagement_rate']:.2f}%"]
+    rows = [[i + 1, r["title"], str(r["published"])[5:], "Short" if r["format"] == "Short" else "Long"] + cells(r, p)
+            for i, ((_, r), p) in enumerate(zip(df.iterrows(), proc))]
     _table(pdf, ["#", "Video", "Posted", "Type", "Views", "% viewed", "Likes", "Cmts", "Shares", "Engage."], rows,
            [full * .04, full * .34, full * .07, full * .06, full * .1, full * .08, full * .08, full * .07, full * .07,
             full * .09], ["L", "L", "L", "L", "R", "R", "R", "R", "R", "R"])
     pdf.set_font("Noto", size=7.5)
     pdf.set_text_color(*GREY)
-    pdf.multi_cell(0, 4, "Totals from upload until today. Engagement = (likes + comments + shares) / views. "
-                         "Very recent uploads may show low numbers until YouTube's data catches up (2-3 days).",
-                   new_x="LMARGIN", new_y="NEXT")
+    note = "Totals from upload until today. Engagement = (likes + comments + shares) / views."
+    if proc.any():
+        note += (" 'Processing' = uploaded in the last 3 days; YouTube Analytics hasn't caught up yet, "
+                 "so these are left out of the averages.")
+    elif pitch:
+        note += " Uploads from the last 3 days are not shown while YouTube Analytics catches up."
+    pdf.multi_cell(0, 4, note, new_x="LMARGIN", new_y="NEXT")
     if not dec:
         return
-    _section(pdf, "Last 10 uploads: comment decoding")
-    _bullets(pdf, "Takeaways", dec.get("takeaways", []))
+    shown = set(df["video"])
+    vids = [v for v in dec.get("videos", []) if v.get("video") in shown]
+    takeaways = (dec.get("brand_takeaways") or []) if pitch else dec.get("takeaways", [])
+    if not vids and not takeaways:
+        return
+    _section(pdf, f"Last {len(df)} uploads: what viewers say")
+    _bullets(pdf, "Highlights" if pitch else "Takeaways", takeaways)
     titles = dict(zip(df["video"], df["title"]))
-    for v in dec.get("videos", []):
+    for v in vids:
         if pdf.get_y() > 245:
             pdf.add_page()
         sent = v.get("sentiment") or {}
         head = titles.get(v.get("video"), v.get("video", ""))
         if sent:
-            head += f"   ({sent.get('positive', 0)}% positive, {sent.get('negative', 0)}% negative)"
+            head += (f"   ({sent.get('positive', 0)}% positive)" if pitch else
+                     f"   ({sent.get('positive', 0)}% positive, {sent.get('negative', 0)}% negative)")
         pdf.set_font("Noto", "B", 9)
         pdf.set_text_color(*NAVY)
         pdf.multi_cell(0, 5, head, new_x="LMARGIN", new_y="NEXT")
@@ -391,7 +458,7 @@ def _recent(pdf, df, dec):
         pdf.ln(1.5)
     pdf.set_font("Noto", size=7.5)
     pdf.set_text_color(*GREY)
-    pdf.multi_cell(0, 4, f"AI summary of {dec.get('comments_read', 0)} top comments; quotes translated into English; "
+    pdf.multi_cell(0, 4, f"From {_pl(dec.get('comments_read', 0), 'top comment')}; quotes translated into English; "
                          "percentages are approximate.", new_x="LMARGIN", new_y="NEXT")
 
 
@@ -420,7 +487,7 @@ def _yearly_chart(y):
     return buf
 
 
-def summary_points(data, start, end, voice=None):
+def summary_points(data, start, end, voice=None, pitch=False):
     """Plain-language summary built only from the report's own numbers: (tiles, bullets)."""
     tiles, pts = [], []
     stats = (data.get("info") or {}).get("statistics", {})
@@ -464,7 +531,7 @@ def summary_points(data, start, end, voice=None):
         share = max(g.get("female", 0), g.get("male", 0))
         ages = a.head(2)
         where = " in India" if demo is data.get("demo_in") else ""
-        age_txt = " and ".join(str(x).replace("age", "") for x in ages.index)
+        age_txt = " and ".join(_age(x) for x in ages.index)
         line = (f"Mostly {lead} ({share:.0f}%{where}), aged {age_txt} "
                 f"({ages.sum():.0f}%{' together' if len(ages) > 1 else ''}).")
         tiles.append((f"{lead.title()} viewers", f"{share:.0f}%"))
@@ -503,9 +570,12 @@ def summary_points(data, start, end, voice=None):
                                                  for c in cw[:3]) + "."))
     rec = data.get("recent")
     if rec is not None and not rec.empty:
-        best = rec.loc[rec["engagement_rate"].idxmax()]
-        pts.append(("Latest uploads", f"Last {len(rec)} uploads average {rec['engagement_rate'].mean():.2f}% engagement; "
-                                      f"best: \u201c{best['title']}\u201d ({best['engagement_rate']:.2f}%)."))
+        import recent as _rc
+        rec = _rc.settled(rec)          # leave out uploads YouTube hasn't finished counting
+        if not rec.empty:
+            best = rec.loc[rec["engagement_rate"].idxmax()]
+            pts.append(("Latest uploads", f"Last {len(rec)} settled uploads average {rec['engagement_rate'].mean():.2f}% "
+                                          f"engagement; best: \u201c{best['title']}\u201d ({best['engagement_rate']:.2f}%)."))
 
     if voice:
         vs = voice if "summary" not in voice else {"": voice}
@@ -525,15 +595,15 @@ def summary_points(data, start, end, voice=None):
     return tiles[:6], pts
 
 
-def safe_summary(data, start, end, voice=None):
+def safe_summary(data, start, end, voice=None, pitch=False):
     try:
-        return summary_points(data, start, end, voice)
+        return summary_points(data, start, end, voice, pitch)
     except Exception:
         return [], []
 
 
-def _summary(pdf, data, start, end, voice):
-    tiles, pts = safe_summary(data, start, end, voice)
+def _summary(pdf, data, start, end, voice, pitch=False):
+    tiles, pts = safe_summary(data, start, end, voice, pitch)
     if not tiles and not pts:
         return
     _section(pdf, "Summary")
@@ -559,7 +629,102 @@ def _summary(pdf, data, start, end, voice):
     pdf.multi_cell(0, 4, "Details, charts and sources follow on the next pages.", new_x="LMARGIN", new_y="NEXT")
 
 
-def build_pdf(data, start, end, prepared_by="Ping Network", voice=None, sections=None, prepared_for=""):
+def _dedupe(items, limit):
+    """Drop repeats, comparing only the category name before any ' - ' / ':' explanation."""
+    import re as _re
+    out, seen = [], set()
+    for x in items:
+        k = _re.split(r"\s[-–—]\s|:", str(x))[0].strip().lower()
+        if x and k and k not in seen:
+            seen.add(k)
+            out.append(str(x).strip())
+    return out[:limit]
+
+
+def brand_fit(data, voice=None):
+    """(categories, formats) for the pitch's closing page, built from the report's own data."""
+    vs = [] if not voice else ([voice] if "summary" in voice else list(voice.values()))
+    u = data.get("usp") or {}
+    cats = _dedupe([c for v in vs for c in v.get("brand_categories", [])] + list(u.get("best_for_brands", [])), 6)
+
+    formats = []
+    fm = data.get("formats")
+    sv = 0
+    if fm is not None and not fm.empty:
+        ft = fm["views"].sum() or 1
+        sh = fm[fm.iloc[:, 0].astype(str).str.upper() == "SHORTS"]
+        sv = sh["views"].iloc[0] / ft if not sh.empty else 0
+    if sv >= 0.25:
+        formats.append(("Dedicated Shorts", f"Shorts bring {sv:.0%} of the channel's views - a 30-60 second Short built "
+                                            "around the product in use."))
+    if sv < 0.9:
+        formats.append(("Integration in a long-form video", "A 60-90 second segment inside a full video, where viewers "
+                                                            "watch longest."))
+    formats.append(("Pinned comment & description link", "A trackable link or code under the video, so the brand can "
+                                                          "measure clicks and sales."))
+    y = data.get("yearly")
+    if y is not None and not y.empty:
+        top = y.nlargest(3, "watch_hours")
+        months = ", ".join(pd.to_datetime(top["month"]).dt.strftime("%B"))
+        formats.append(("Seasonal series", f"A short series timed to the channel's peak months ({months})."))
+    return cats, formats
+
+
+def _closing(pdf, data, voice, title, contact_email, booking_link, prepared_by):
+    pdf.add_page()
+    _section(pdf, f"Partnering with {title}")
+    tiles, _ = safe_summary(data, dt.date.today(), dt.date.today(), voice, True)
+    keep = [t for t in tiles if not t[0].lower().startswith(("views (period)", "watch hours"))]
+    if keep:
+        _tiles(pdf, keep[:4], per_row=min(4, len(keep[:4])))
+    cats, formats = brand_fit(data, voice)
+    if cats:
+        _bullets(pdf, "Recommended brand categories", cats)
+    if formats:
+        pdf.set_font("Noto", "B", 9.5)
+        pdf.set_text_color(*NAVY)
+        pdf.cell(0, 6, "Integration formats", new_x="LMARGIN", new_y="NEXT")
+        for name, why in formats:
+            pdf.set_x(pdf.l_margin + 2)
+            pdf.set_font("Noto", "B", 8.5)
+            pdf.set_text_color(40, 40, 40)
+            pdf.multi_cell(0, 4.6, "\u2022  " + name, new_x="LMARGIN", new_y="NEXT")
+            pdf.set_x(pdf.l_margin + 6)
+            pdf.set_font("Noto", size=8.5)
+            pdf.multi_cell(0, 4.6, why, new_x="LMARGIN", new_y="NEXT")
+            pdf.ln(0.8)
+        pdf.ln(2)
+    # call to action
+    if pdf.get_y() > 235:
+        pdf.add_page()
+    pdf.ln(4)
+    y = pdf.get_y()
+    full = pdf.w - pdf.l_margin - pdf.r_margin
+    pdf.set_fill_color(*NAVY)
+    pdf.rect(pdf.l_margin, y, full, 34, style="F")
+    pdf.set_fill_color(*ACCENT)
+    pdf.rect(pdf.l_margin, y, 2.2, 34, style="F")
+    pdf.set_xy(pdf.l_margin + 8, y + 5)
+    pdf.set_font("Noto", "B", 13)
+    pdf.set_text_color(255, 255, 255)
+    pdf.cell(0, 7, "Let's plan your campaign", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_x(pdf.l_margin + 8)
+    pdf.set_font("Noto", size=9.5)
+    pdf.set_text_color(215, 224, 245)
+    lines = [f"{prepared_by} manages this partnership."]
+    if contact_email:
+        lines.append(f"Email: {contact_email}")
+    if booking_link:
+        lines.append(f"Book a call: {booking_link}")
+    lines.append("pingnetwork.in")
+    pdf.multi_cell(full - 16, 5.2, "\n".join(lines), new_x="LMARGIN", new_y="NEXT")
+    pdf.set_y(y + 38)
+
+
+def build_pdf(data, start, end, prepared_by="Ping Network", voice=None, sections=None, prepared_for="",
+              mode="pitch", contact_email="", booking_link=""):
+    """mode='pitch' -> brand-facing media kit; mode='diagnosis' -> full internal audit."""
+    pitch = mode != "diagnosis"
     if sections is not None:
         dropped = {k for sec, keys in SECTION_KEYS.items() if sec not in sections for k in keys}
         data = {k: v for k, v in data.items() if k not in dropped}
@@ -583,7 +748,8 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None, sections
     pdf.set_xy(15, 10)
     pdf.set_font("Noto", "B", 9)
     pdf.set_text_color(255, 255, 255)
-    pdf.cell(0, 5, "PING NETWORK  ·  CHANNEL REPORT", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 5, "PING NETWORK  ·  " + ("BRAND PITCH" if pitch else "CHANNEL DIAGNOSIS"),
+             new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("Noto", "B", 20)
     pdf.cell(0, 11, _fit(pdf, title, pdf.w - 30), new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("Noto", size=9)
@@ -596,7 +762,7 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None, sections
 
     # ---- summary
     if show_summary:
-        _summary(pdf, data, start, end, voice)
+        _summary(pdf, data, start, end, voice, pitch)
         if pdf.page_no() == 1 and pdf.get_y() > 150:
             pdf.add_page()
 
@@ -610,7 +776,7 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None, sections
     # ---- creator USP (lifetime)
     life = data.get("lifetime")
     if life is not None:
-        _usp(pdf, life, data.get("usp"))
+        _usp(pdf, life, data.get("usp"), pitch)
 
     # ---- period performance
     t = data.get("totals")
@@ -714,18 +880,18 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None, sections
                  new_x="LMARGIN", new_y="NEXT")
 
     # ---- audience
-    for key, title in (("demo", "Audience: all viewers (share of views)"),
-                       ("demo_in", "Audience in India (share of India's views)")):
+    for key, sec_title in (("demo", "Audience: all viewers (share of views)"),
+                           ("demo_in", "Audience in India (share of India's views)")):
         demo = data.get(key)
         if demo is None or demo.empty:
             continue
-        _section(pdf, title)
+        _section(pdf, sec_title)
         piv = demo.pivot_table(index="ageGroup", columns="gender", values="viewerPercentage",
                                aggfunc="sum").fillna(0)
         genders = [g for g in ("female", "male", "user_specified") if g in piv.columns]
         rows = []
         for age, r in piv.iterrows():
-            rows.append([age.replace("age", "")] + [f"{r[g]:.1f}%" for g in genders] + [f"{r.sum():.1f}%"])
+            rows.append([_age(age)] + [f"{r[g]:.1f}%" for g in genders] + [f"{r.sum():.1f}%"])
         rows.append(["All ages"] + [f"{piv[g].sum():.1f}%" for g in genders] + [f"{piv.values.sum():.0f}%"])
         labels = {"female": "Female", "male": "Male", "user_specified": "Other"}
         n = len(genders) + 2
@@ -736,10 +902,8 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None, sections
     fm = data.get("formats")
     if fm is not None and not fm.empty:
         _section(pdf, "Shorts vs long-form (share of views)")
-        names = {"SHORTS": "Shorts", "VIDEOONDEMAND": "Long-form videos", "LIVESTREAM": "Live streams",
-                 "STORY": "Stories", "UNSPECIFIED": "Other"}
         total = fm["views"].sum() or 1
-        _tiles(pdf, [(f"{names.get(str(r.iloc[0]).upper().replace('_', ''), str(r.iloc[0]).title())} views",
+        _tiles(pdf, [(f"{_format_name(r.iloc[0])} views",
                       f"{_n(r['views'])}  ({r['views'] / total:.0%})") for _, r in fm.head(4).iterrows()],
                per_row=min(4, len(fm)))
 
@@ -772,11 +936,13 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None, sections
     pdf.set_auto_page_break(True, margin=18)
     rec = data.get("recent")
     if rec is not None and not rec.empty:
-        _recent(pdf, rec.reset_index(drop=True), data.get("recent_decode"))
+        _recent(pdf, rec.reset_index(drop=True), data.get("recent_decode"), pitch)
     if voice:
         if "summary" in voice:            # a single analysis
-            _voice(pdf, voice)
+            _voice(pdf, voice, pitch=pitch)
         else:                             # {"Shorts": ..., "Long-form videos": ...}
             for label, v in voice.items():
-                _voice(pdf, v, label)
+                _voice(pdf, v, label, pitch)
+    if pitch:
+        _closing(pdf, data, voice, title, contact_email, booking_link, prepared_by)
     return bytes(pdf.output())
