@@ -69,6 +69,7 @@ def video_details(creds, video_ids):
                                         id=",".join(ids[i:i + 50])).execute()
         for v in resp.get("items", []):
             out[v["id"]] = {"title": v["snippet"]["title"],
+                            "published": v["snippet"].get("publishedAt", "")[:10],
                             "seconds": _seconds(v.get("contentDetails", {}).get("duration")),
                             "live": "liveStreamingDetails" in v}
     return out

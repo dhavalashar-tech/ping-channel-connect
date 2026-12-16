@@ -265,7 +265,73 @@ SECTION_KEYS = {
     "Audience age & gender": ["demo", "demo_in"],
     "Shorts vs long-form": ["formats", "videos"],
     "Last 10 uploads": ["recent", "recent_decode"],
+    "Creator USP (lifetime)": ["lifetime", "usp"],
 }
+
+
+def _usp(pdf, life, u):
+    full = pdf.w - pdf.l_margin - pdf.r_margin
+    _section(pdf, f"Creator USP (lifetime, since {life.get('since', '')[:4]})")
+    if u and u.get("usp"):
+        y = pdf.get_y()
+        pdf.set_fill_color(*LIGHT)
+        pdf.set_draw_color(*ACCENT)
+        pdf.set_line_width(0.8)
+        pdf.set_font("Noto", "B", 11)
+        pdf.set_text_color(*NAVY)
+        pdf.set_x(pdf.l_margin + 4)
+        pdf.multi_cell(full - 6, 6, u["usp"], fill=True, align="L", new_x="LMARGIN", new_y="NEXT")
+        pdf.line(pdf.l_margin, y, pdf.l_margin, pdf.get_y())
+        pdf.ln(3)
+    fm = life.get("formats")
+    if fm is not None and not fm.empty:
+        names = {"SHORTS": "Shorts", "VIDEOONDEMAND": "Long-form", "LIVESTREAM": "Live", "STORY": "Stories"}
+        total = fm["views"].sum() or 1
+        _tiles(pdf, [(f"Lifetime {names.get(str(r.iloc[0]).upper().replace('_', ''), str(r.iloc[0]).title())} views",
+                      f"{_n(r['views'])} ({r['views'] / total:.0%})") for _, r in fm.head(4).iterrows()],
+               per_row=min(4, len(fm)))
+    if u:
+        _bullets(pdf, "Strengths", [f"{x.get('title', '')}: {x.get('evidence', '')}" for x in u.get("strengths", [])])
+        cw = u.get("content_that_works", [])
+        if cw:
+            if pdf.get_y() > 235:
+                pdf.add_page()
+            pdf.set_font("Noto", "B", 9.5)
+            pdf.set_text_color(*NAVY)
+            pdf.cell(0, 6, "What content works best", new_x="LMARGIN", new_y="NEXT")
+            for c in cw:
+                pdf.set_font("Noto", "B", 8.5)
+                pdf.set_text_color(40, 40, 40)
+                pdf.set_x(pdf.l_margin + 2)
+                pdf.multi_cell(0, 4.6, f"\u2022  {c.get('category', '')} ({c.get('share_of_top_views_pct', '')}% of top-50 views)",
+                               new_x="LMARGIN", new_y="NEXT")
+                pdf.set_font("Noto", size=8.5)
+                pdf.set_x(pdf.l_margin + 6)
+                ex = "; ".join(c.get("examples", []))
+                pdf.multi_cell(0, 4.6, c.get("why", "") + (f" e.g. {ex}" if ex else ""), new_x="LMARGIN", new_y="NEXT")
+                pdf.ln(0.8)
+            pdf.ln(1.5)
+        if u.get("formats"):
+            _bullets(pdf, "Shorts vs long-form", [u["formats"]])
+        _bullets(pdf, "Best fit for brands", u.get("best_for_brands", []))
+        _bullets(pdf, "Watch-outs", u.get("watch_outs", []))
+    top = life.get("top")
+    if top is not None and not top.empty:
+        if pdf.get_y() > 215:
+            pdf.add_page()
+        pdf.set_font("Noto", "B", 9.5)
+        pdf.set_text_color(*NAVY)
+        pdf.cell(0, 6, "Top 10 videos of all time", new_x="LMARGIN", new_y="NEXT")
+        rows = [(i + 1, r["title"], "Short" if r["format"] == "Short" else "Long", str(r["published"])[:7],
+                 _n(r["views"]), f"{r['averageViewPercentage']:.0f}%", f"{r['engagement_rate']:.2f}%",
+                 _n(r["subscribersGained"])) for i, (_, r) in enumerate(top.head(10).iterrows())]
+        _table(pdf, ["#", "Video", "Type", "Posted", "Views", "% viewed", "Engage.", "Subs +"], rows,
+               [full * .05, full * .43, full * .07, full * .09, full * .12, full * .08, full * .08, full * .08],
+               ["L", "L", "L", "L", "R", "R", "R", "R"])
+    pdf.set_font("Noto", size=7.5)
+    pdf.set_text_color(*GREY)
+    pdf.multi_cell(0, 4, "Lifetime figures from YouTube Analytics. USP, strengths and content types are AI-generated "
+                         "from these figures and video titles.", new_x="LMARGIN", new_y="NEXT")
 
 
 def _recent(pdf, df, dec):
@@ -394,6 +460,11 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None, sections
         _tiles(pdf, [("Subscribers", _n(stats.get("subscriberCount"))),
                      ("Total views", _n(stats.get("viewCount"))),
                      ("Videos", _n(stats.get("videoCount")))], per_row=3)
+
+    # ---- creator USP (lifetime)
+    life = data.get("lifetime")
+    if life is not None:
+        _usp(pdf, life, data.get("usp"))
 
     # ---- period performance
     t = data.get("totals")

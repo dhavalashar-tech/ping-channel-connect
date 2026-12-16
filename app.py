@@ -25,6 +25,7 @@ from googleapiclient.errors import HttpError
 import db
 import recent
 import report
+import usp
 import voice
 import google_oauth as go
 import youtube_data as yd
@@ -339,6 +340,31 @@ def decode_recent(channel_id, day):
                          CFG["ANTHROPIC_API_KEY"], CFG.get("ANTHROPIC_MODEL"), CFG.get("YOUTUBE_API_KEY"))
 
 
+def usp_week():
+    y, w, _ = dt.date.today().isocalendar()
+    return f"{y}-W{w:02d}"
+
+
+@st.cache_data(ttl=86400, show_spinner="Fetching lifetime performance…")
+def load_lifetime(channel_id, week):
+    row = db.get_channel(channel_id)
+    creds = creds_for(row)
+    info = next((c for c in yd.my_channels(creds) if c["id"] == channel_id), None)
+    return usp.lifetime_data(creds, channel_id, info), info
+
+
+@st.cache_data(ttl=7 * 86400, show_spinner="Working out the creator's USP… (about 30–60 seconds)")
+def usp_for(channel_id, week):
+    life, info = load_lifetime(channel_id, week)
+    title = (info or {}).get("snippet", {}).get("title", channel_id)
+    return usp.analyse(title, (info or {}).get("statistics", {}), life,
+                       CFG["ANTHROPIC_API_KEY"], CFG.get("ANTHROPIC_MODEL"))
+
+
+def usp_key(channel_id, week):
+    return f"usp::{channel_id}::{week}"
+
+
 def recent_key(channel_id, day):
     return f"recent::{channel_id}::{day}"
 
@@ -395,17 +421,25 @@ def voice_key(channel_id, start, end):
     return f"voice::{channel_id}::{start}::{end}"
 
 
-PDF_SECTIONS = ["Channel at a glance", "Performance in this period", "Revenue", "Daily trends",
+PDF_SECTIONS = ["Channel at a glance", "Creator USP (lifetime)", "Performance in this period", "Revenue", "Daily trends",
                 "12-month trend", "Traffic sources", "Top countries", "Top cities", "Audience age & gender",
                 "Shorts vs long-form", "Last 10 uploads", "Audience Voice"]
 PDF_DEFAULT = [x for x in PDF_SECTIONS if x != "Revenue"]   # creator earnings are usually not for brands
 
 
 @st.cache_data(ttl=3600, show_spinner="Building PDF report…")
-def pdf_for(channel_id, start, end, voice_json="", sections=tuple(PDF_DEFAULT), prepared_for="", recent_json=""):
+def pdf_for(channel_id, start, end, voice_json="", sections=tuple(PDF_DEFAULT), prepared_for="", recent_json="",
+            usp_json=""):
     """All arguments are part of the cache key, so the PDF is rebuilt whenever any of them changes."""
     data, _ = load_all(channel_id, start, end)
     data = dict(data)
+    if "Creator USP (lifetime)" in sections:
+        try:
+            data["lifetime"] = load_lifetime(channel_id, usp_week())[0]
+            if usp_json:
+                data["usp"] = json.loads(usp_json)
+        except Exception:
+            pass
     if "Last 10 uploads" in sections:
         try:
             data["recent"] = load_recent(channel_id, dt.date.today().isoformat())
@@ -536,6 +570,66 @@ def yearly_section(row):
                                    "Subscribers gained": y["subscribersGained"]}), hide_index=True, width="stretch")
 
 
+def usp_section(row):
+    cid, week = row["channel_id"], usp_week()
+    with st.expander("⭐ Creator USP (lifetime) — strengths & what content works best", expanded=True):
+        try:
+            life, _ = load_lifetime(cid, week)
+        except Exception as e:
+            st.caption(f"Lifetime data unavailable: {e}")
+            return
+        top = life["top"]
+        fm = life.get("formats")
+        if fm is not None and not fm.empty:
+            total = fm["views"].sum() or 1
+            cols = st.columns(len(fm))
+            for col, (_, r) in zip(cols, fm.iterrows()):
+                col.metric(f"Lifetime {FORMAT_LABELS.get(str(r.iloc[0]).upper().replace('_', ''), str(r.iloc[0]).title())} views",
+                           fmt_int(r["views"]), f"{r['views'] / total:.0%} · {fmt_int(r['subscribersGained'])} subs",
+                           delta_color="off")
+        uk = usp_key(cid, week)
+        if "ANTHROPIC_API_KEY" in CFG and not st.session_state.get(uk):
+            st.caption(f"Looks at the channel's top {len(top)} videos of all time (since {life['since']}) and works out "
+                       "its strengths, which content types work best and which brands fit.")
+            st.button("Find this creator's USP", key=f"usp::{cid}", on_click=lambda: st.session_state.__setitem__(uk, True))
+        elif "ANTHROPIC_API_KEY" in CFG:
+            try:
+                u = usp_for(cid, week)
+            except Exception as e:
+                st.session_state[uk] = False
+                st.warning(f"Couldn't work out the USP: {e}")
+                u = None
+            if u:
+                st.success(f"**USP:** {md(u.get('usp', ''))}")
+                if u.get("strengths"):
+                    st.markdown("**💪 Strengths**")
+                    st.markdown("\n".join(f"- **{md(x.get('title', ''))}**: {md(x.get('evidence', ''))}" for x in u["strengths"]))
+                if u.get("content_that_works"):
+                    st.markdown("**🎯 What content works best**")
+                    st.dataframe(pd.DataFrame([{
+                        "Content type": c.get("category"), "Share of top-50 views": f"{c.get('share_of_top_views_pct', '')}%",
+                        "Why it works": c.get("why"), "Examples": " · ".join(c.get("examples", []))}
+                        for c in u["content_that_works"]]), hide_index=True, width="stretch")
+                if u.get("formats"):
+                    st.markdown(f"**📱 Shorts vs long-form:** {md(u['formats'])}")
+                l, r = st.columns(2)
+                l.markdown("**🛍️ Best fit for brands**")
+                l.markdown("\n".join(f"- {md(x)}" for x in u.get("best_for_brands", [])) or "_—_")
+                r.markdown("**⚠️ Watch-outs**")
+                r.markdown("\n".join(f"- {md(x)}" for x in u.get("watch_outs", [])) or "_—_")
+        if not top.empty:
+            st.markdown("**Top 10 videos of all time**")
+            st.dataframe(pd.DataFrame({
+                "Video": top["title"], "Format": top["format"], "Posted": top["published"],
+                "Views": top["views"].astype(int), "Avg % viewed": top["averageViewPercentage"].round(0).astype(int).astype(str) + "%",
+                "Engagement": top["engagement_rate"].map("{:.2f}%".format), "Subs +": top["subscribersGained"].astype(int),
+                "Link": "https://youtu.be/" + top["video"]}).head(10), hide_index=True, width="stretch",
+                column_config={"Link": st.column_config.LinkColumn("Link", display_text="Open"),
+                               "Views": st.column_config.NumberColumn(format="localized")})
+        st.caption("Lifetime figures from YouTube Analytics. The USP is AI-generated from those figures and video titles; "
+                   "content types are AI groupings.")
+
+
 def recent_section(row):
     st.divider()
     st.subheader("🆕 Last 10 uploads — performance & comment decoding")
@@ -636,6 +730,7 @@ def dashboard(row):
     if c2.button("Refresh data"):
         load_all.clear()
         load_yearly.clear()
+        load_lifetime.clear()
         pdf_for.clear()
         voice_for.clear()
 
@@ -662,6 +757,10 @@ def dashboard(row):
                           on_click=lambda: st.session_state.__setitem__(vk, True))
             else:
                 st.caption("Audience Voice needs ANTHROPIC_API_KEY in the app's Secrets.")
+        uk = usp_key(cid, usp_week())
+        if "Creator USP (lifetime)" in sections and not st.session_state.get(uk) and "ANTHROPIC_API_KEY" in CFG:
+            st.button("➕ Add the creator's USP (about 1 minute)", key=f"addusp::{cid}",
+                      on_click=lambda: st.session_state.__setitem__(uk, True))
         rk = recent_key(cid, dt.date.today().isoformat())
         if "Last 10 uploads" in sections and not st.session_state.get(rk) and "ANTHROPIC_API_KEY" in CFG:
             st.button("➕ Add comment decoding for the last 10 uploads (1–2 minutes)", key=f"addrecent::{cid}",
@@ -676,9 +775,15 @@ def dashboard(row):
                     rdec = decode_recent(cid, today)
                 except Exception:
                     rdec = {}
+            ures = {}
+            if "Creator USP (lifetime)" in sections and st.session_state.get(usp_key(cid, usp_week())):
+                try:
+                    ures = usp_for(cid, usp_week())
+                except Exception:
+                    ures = {}
             pdf_bytes = pdf_for(cid, rng[0], rng[1], json.dumps(voices) if voices else "",
                                 tuple(x for x in PDF_SECTIONS if x in sections), brand or "",
-                                json.dumps(rdec) if rdec else "")
+                                json.dumps(rdec) if rdec else "", json.dumps(ures) if ures else "")
             safe_name = re.sub(r"[^A-Za-z0-9]+", "_", (info or {}).get("snippet", {}).get("title", cid))
             suffix = f"_for_{re.sub(r'[^A-Za-z0-9]+', '_', brand).strip('_')}" if brand.strip() else ""
             st.download_button("📄 Download PDF report" + (" (with Audience Voice)" if voices else ""), pdf_bytes,
@@ -694,6 +799,7 @@ def dashboard(row):
         a.metric("Subscribers (lifetime)", fmt_int(stats.get("subscriberCount")))
         b.metric("Views (lifetime)", fmt_int(stats.get("viewCount")))
         c.metric("Videos", fmt_int(stats.get("videoCount")))
+        usp_section(row)
 
     st.markdown(f"#### {rng[0]:%d %b %Y} – {rng[1]:%d %b %Y}")
     t = data["totals"]
