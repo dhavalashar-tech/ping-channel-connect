@@ -303,6 +303,7 @@ def _voice(pdf, v, label="", pitch=False):
 SECTION_KEYS = {
     "Performance in this period": ["totals"],
     "Engaged views & loyalty": ["engaged", "subs_split"],
+    "New, casual & regular viewers": ["studio_viewers"],
     "Revenue": ["revenue", "revenue_daily"],
     "Daily trends": ["daily"],
     "12-month trend": ["yearly"],
@@ -508,6 +509,44 @@ def loyalty(data):
     return out
 
 
+def _viewer_mix(pdf, data):
+    import studio_import
+    sm = studio_import.summary(data.get("studio_viewers") or {})
+    if not sm:
+        return
+    if pdf.get_y() > 200:
+        pdf.add_page()
+    _section(pdf, "New, casual & regular viewers")
+    t = sm["total"]
+    _tiles(pdf, [("New viewers", f"{_n(t.get('new'))} ({sm['new_share']:.0%})"),
+                 ("Casual viewers", f"{_n(t.get('casual'))} ({sm['casual_share']:.1%})"),
+                 ("Regular viewers", f"{_n(t.get('regular'))} ({sm['regular_share']:.1%})")])
+    pdf.set_font("Noto", size=8.5)
+    pdf.set_text_color(30, 30, 30)
+    lines = [f"{sm['new_share']:.0%} of the people who watched were new to the channel - fresh reach for a brand, "
+             "not the same audience every time."]
+    if sm.get("most_loyal"):
+        lines.append(f"Loyal fans' favourite: {sm['most_loyal']['title']} "
+                     f"({sm['most_loyal']['returning_share']:.0%} returning viewers).")
+    if sm.get("most_new"):
+        lines.append(f"Biggest new reach: {sm['most_new']['title']} ({_n(sm['most_new'].get('new'))} new viewers).")
+    pdf.multi_cell(0, 4.6, " ".join(lines), new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(2)
+    vids = sm.get("videos", [])[:10]
+    if vids:
+        full = pdf.w - pdf.l_margin - pdf.r_margin
+        _table(pdf, ["Video", "Regular", "Casual", "New", "Returning share"],
+               [[v["title"], _n(v.get("regular")), _n(v.get("casual")), _n(v.get("new")),
+                 f"{v['returning_share']:.0%}"] for v in vids],
+               [full * .52, full * .11, full * .11, full * .11, full * .15], ["L", "R", "R", "R", "R"])
+    pdf.set_font("Noto", size=7.5)
+    pdf.set_text_color(*GREY)
+    per = (data.get("studio_viewers") or {}).get("period")
+    pdf.multi_cell(0, 4, "From YouTube Studio" + (f" ({per})" if per else "") + ". New = first time watching in the "
+                         "period; casual = watched in 1-5 of the last 12 months; regular = 6 or more months.",
+                   new_x="LMARGIN", new_y="NEXT")
+
+
 def _loyalty(pdf, data):
     lo = loyalty(data)
     if not lo:
@@ -563,6 +602,12 @@ def summary_points(data, start, end, voice=None, pitch=False):
             bits.append(f"subscribers bring {lo['sub_views']:.0%} of views and {lo['sub_watch']:.0%} of watch time")
         txt = "; ".join(bits)
         pts.append(("Loyalty", txt[:1].upper() + txt[1:] + "."))
+    if data.get("studio_viewers"):
+        import studio_import
+        sm = studio_import.summary(data["studio_viewers"])
+        if sm:
+            pts.append(("Audience mix", f"{sm['new_share']:.0%} of viewers were new to the channel, "
+                                        f"{sm['casual_share']:.0%} casual and {sm['regular_share']:.1%} regular."))
 
     tr = data.get("traffic")
     if tr is not None and not tr.empty:
@@ -849,6 +894,7 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None, sections
             ("Shares", _n(r["shares"])),
         ])
     _loyalty(pdf, data)
+    _viewer_mix(pdf, data)
 
     rev = data.get("revenue")
     if rev is not None and not rev.empty:

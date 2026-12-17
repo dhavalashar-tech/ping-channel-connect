@@ -29,6 +29,7 @@ from googleapiclient.errors import HttpError
 import db
 import recent
 import report
+import studio_import
 import theme
 import usp
 import voice
@@ -593,7 +594,7 @@ def voice_key(channel_id, start, end):
 
 
 PDF_SECTIONS = ["Summary", "Channel at a glance", "Creator USP (lifetime)", "Performance in this period",
-                "Engaged views & loyalty", "Revenue", "Daily trends",
+                "Engaged views & loyalty", "New, casual & regular viewers", "Revenue", "Daily trends",
                 "12-month trend", "Traffic sources", "Top countries", "Top cities", "Audience age & gender",
                 "Shorts vs long-form", "Last 10 uploads", "Audience Voice"]
 PDF_DEFAULT = [x for x in PDF_SECTIONS if x != "Revenue"]   # creator earnings are usually not for brands
@@ -601,7 +602,7 @@ PDF_DEFAULT = [x for x in PDF_SECTIONS if x != "Revenue"]   # creator earnings a
 
 @st.cache_data(ttl=3600, show_spinner="Building PDF report…")
 def pdf_for(channel_id, start, end, voice_json="", sections=tuple(PDF_DEFAULT), prepared_for="", recent_json="",
-            usp_json="", mode="pitch", contact_email="", booking_link=""):
+            usp_json="", mode="pitch", contact_email="", booking_link="", studio_json=""):
     """All arguments are part of the cache key, so the PDF is rebuilt whenever any of them changes."""
     data, _ = load_all(channel_id, start, end)
     data = dict(data)
@@ -624,6 +625,8 @@ def pdf_for(channel_id, start, end, voice_json="", sections=tuple(PDF_DEFAULT), 
             data["yearly"] = load_yearly(channel_id)
         except Exception:
             pass
+    if studio_json:
+        data["studio_viewers"] = json.loads(studio_json)
     v = json.loads(voice_json) if voice_json and "Audience Voice" in sections else None
     return report.build_pdf(data, start, end, voice=v or None, sections=list(sections),
                             prepared_for=prepared_for.strip(), mode=mode,
@@ -939,6 +942,64 @@ def loyalty_section(data, errors):
                "so subscribers vs non-subscribers is shown as the loyal-vs-new audience view.")
 
 
+def viewer_mix_section(row):
+    cid = row["channel_id"]
+    theme.section("New, casual & regular viewers", "👥", "From a YouTube Studio export - YouTube's API doesn't share this")
+    saved = db.get_studio(cid)
+    with st.expander("How to get this file from YouTube Studio" if saved else
+                     "➕ Add new / casual / regular viewers (upload a YouTube Studio export)", expanded=not saved):
+        st.markdown("1. YouTube Studio → **Analytics** → **Advanced mode**\n"
+                    "2. **Breakdown: Content**, pick the date range (ideally the same as above)\n"
+                    "3. **Metrics:** New viewers, Returning viewers, Casual viewers, Regular viewers\n"
+                    "4. Click the **download ↓** icon → **Comma-separated values (.csv)**, then upload the file here.")
+        up = st.file_uploader("Studio export (.zip or .csv)", type=["zip", "csv"], key=f"studio::{cid}")
+        if up is not None and st.session_state.get(f"studio_done::{cid}") != up.file_id:
+            try:
+                parsed = studio_import.parse(up.getvalue(), up.name)
+                db.save_studio(cid, up.name, json.dumps(parsed))
+                st.session_state[f"studio_done::{cid}"] = up.file_id
+                pdf_for.clear()
+                saved = db.get_studio(cid)
+                st.success(f"Imported {len(parsed['videos'])} videos.")
+            except Exception as e:
+                st.error(f"Couldn't read this file: {e}")
+    if not saved:
+        return
+    d = json.loads(saved["data_json"])
+    sm = studio_import.summary(d)
+    if not sm:
+        st.caption("The uploaded file had no viewer numbers.")
+        return
+    t = sm["total"]
+    cols = st.columns(4)
+    cols[0].metric("New viewers", fmt_int(t.get("new")), f"{sm['new_share']:.0%} of viewers", delta_color="off")
+    cols[1].metric("Casual viewers", fmt_int(t.get("casual")), f"{sm['casual_share']:.1%}", delta_color="off")
+    cols[2].metric("Regular viewers", fmt_int(t.get("regular")), f"{sm['regular_share']:.1%}", delta_color="off")
+    cols[3].metric("Returning (casual + regular)", fmt_int(t.get("returning")))
+    if sm.get("videos"):
+        st.dataframe(pd.DataFrame([{
+            "Video": v["title"], "Regular": int(v.get("regular", 0)), "Casual": int(v.get("casual", 0)),
+            "Returning": int(v.get("returning", 0)), "New": int(v.get("new", 0)),
+            "Returning share": f"{v['returning_share']:.0%}"} for v in sm["videos"][:25]]),
+            hide_index=True, width="stretch")
+    hl = []
+    if sm.get("most_loyal"):
+        hl.append(f"**Loyal fans' favourite:** {sm['most_loyal']['title']} ({sm['most_loyal']['returning_share']:.0%} returning)")
+    if sm.get("most_new"):
+        hl.append(f"**Biggest new reach:** {sm['most_new']['title']} ({fmt_int(sm['most_new'].get('new'))} new viewers)")
+    if hl:
+        st.markdown("  \n".join(hl))
+    st.caption(f"Uploaded {saved['uploaded_at'][:10]} from {saved['filename']}"
+               + (f" (period {d['period']})" if d.get("period") else "")
+               + ". Per-video rows can't be added up - one person can watch several videos."
+               + (" No 'Total' row in the file, so the totals above are a sum and over-count." if d.get("total_is_sum") else ""))
+    if st.button("Remove this upload", key=f"studio_rm::{cid}"):
+        db.delete_studio(cid)
+        st.session_state.pop(f"studio_done::{cid}", None)
+        pdf_for.clear()
+        st.rerun()
+
+
 def formats_section(data):
     theme.section("Shorts vs long-form", "🎬", "Which format brings the views")
     fm = data.get("formats")
@@ -1043,7 +1104,8 @@ def dashboard(row):
             pdf_bytes = pdf_for(cid, rng[0], rng[1], json.dumps(voices) if voices else "",
                                 tuple(x for x in PDF_SECTIONS if x in sections), brand or "",
                                 json.dumps(rdec) if rdec else "", json.dumps(ures) if ures else "",
-                                mode, contact_email or "", booking_link or "")
+                                mode, contact_email or "", booking_link or "",
+                                (db.get_studio(cid) or {}).get("data_json", ""))
             safe_name = re.sub(r"[^A-Za-z0-9]+", "_", (info or {}).get("snippet", {}).get("title", cid))
             suffix = f"_for_{re.sub(r'[^A-Za-z0-9]+', '_', brand).strip('_')}" if brand.strip() else ""
             label = "Brand Pitch" if mode == "pitch" else "Diagnosis"
@@ -1078,6 +1140,7 @@ def dashboard(row):
         cols[5].metric("Shares", fmt_int(r["shares"]))
 
     loyalty_section(data, errors)
+    viewer_mix_section(row)
 
     rev = data.get("revenue")
     if rev is not None and not rev.empty:

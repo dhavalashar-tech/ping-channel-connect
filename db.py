@@ -44,6 +44,12 @@ def init(encryption_key: str, path: str = DB_PATH):
                 expires_at      TEXT,
                 used_at         TEXT
             );
+            CREATE TABLE IF NOT EXISTS studio_viewers (
+                channel_id  TEXT PRIMARY KEY,
+                filename    TEXT,
+                data_json   TEXT NOT NULL,
+                uploaded_at TEXT
+            );
             CREATE TABLE IF NOT EXISTS ai_usage (
                 channel_id TEXT NOT NULL,
                 day        TEXT NOT NULL,
@@ -118,6 +124,7 @@ def set_status(channel_id, status, error=None):
 def delete_channel(channel_id):
     with _conn() as c:
         c.execute("DELETE FROM invites WHERE channel_id=?", (channel_id,))
+        c.execute("DELETE FROM studio_viewers WHERE channel_id=?", (channel_id,))
         c.execute("DELETE FROM channels WHERE channel_id=?", (channel_id,))
 
 
@@ -164,3 +171,22 @@ def ai_add(channel_id, day):
     with _conn() as c:
         c.execute("INSERT INTO ai_usage (channel_id, day, n) VALUES (?,?,1) "
                   "ON CONFLICT(channel_id, day) DO UPDATE SET n = n + 1", (channel_id, day))
+
+
+# ---------- New / casual / regular viewers uploaded from YouTube Studio ----------
+def save_studio(channel_id, filename, data_json):
+    with _conn() as c:
+        c.execute("INSERT INTO studio_viewers (channel_id, filename, data_json, uploaded_at) VALUES (?,?,?,?) "
+                  "ON CONFLICT(channel_id) DO UPDATE SET filename=excluded.filename, data_json=excluded.data_json, "
+                  "uploaded_at=excluded.uploaded_at", (channel_id, filename, data_json, _now().isoformat()))
+
+
+def get_studio(channel_id):
+    with _conn() as c:
+        r = c.execute("SELECT * FROM studio_viewers WHERE channel_id=?", (channel_id,)).fetchone()
+        return dict(r) if r else None
+
+
+def delete_studio(channel_id):
+    with _conn() as c:
+        c.execute("DELETE FROM studio_viewers WHERE channel_id=?", (channel_id,))
