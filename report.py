@@ -711,12 +711,12 @@ def _closing(pdf, data, voice, title, contact_email, booking_link, prepared_by):
     pdf.set_x(pdf.l_margin + 8)
     pdf.set_font("Noto", size=9.5)
     pdf.set_text_color(215, 224, 245)
-    lines = [f"{prepared_by} manages this partnership."]
+    lines = []
     if contact_email:
         lines.append(f"Email: {contact_email}")
     if booking_link:
         lines.append(f"Book a call: {booking_link}")
-    lines.append("pingnetwork.in")
+    lines.append(f"Report prepared with {prepared_by}  ·  pingnetwork.in")
     pdf.multi_cell(full - 16, 5.2, "\n".join(lines), new_x="LMARGIN", new_y="NEXT")
     pdf.set_y(y + 38)
 

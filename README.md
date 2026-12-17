@@ -127,3 +127,21 @@ Kaaching already has the Google sign-in, verified client and token storage. Insi
 | `youtube_data.py` | Data API + Analytics API calls |
 | `db.py` | SQLite storage + token encryption |
 | `.streamlit/secrets.toml.example` | All settings |
+
+## Self-serve creators (`/?connect`)
+
+Any creator can connect their own channel without an invite:
+
+1. `https://<app>/?connect` shows the public page with **Continue with Google**.
+2. The OAuth `state` is a signed, 1-hour token (`self.<nonce>.<ts>.<hmac>`, signed with `TOKEN_ENCRYPTION_KEY`),
+   so no database row is needed and forged links are rejected.
+3. After Google redirects back, every channel on the chosen account is saved as connected
+   (`added_by = "Self sign-up"`; team-added details are kept if the channel already exists).
+4. The creator lands on their own dashboard (same `dashboard()` as the team, limited to their channel(s)),
+   with Sign out and **Disconnect and delete my data** (revokes the Google token and deletes the row).
+   Signing in again uses the same button.
+5. Self-serve sign-ups don't ask for the revenue scope.
+6. AI analyses (Audience Voice, USP, last-10 decoding) are capped per channel per day for creators:
+   `CREATOR_AI_DAILY_LIMIT` in Secrets (default 6). The team is not capped. Usage is in the `ai_usage` table.
+
+Every self sign-up uses one of the unverified app's 100 lifetime Google user seats until the app is verified.

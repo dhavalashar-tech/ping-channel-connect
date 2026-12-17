@@ -44,6 +44,12 @@ def init(encryption_key: str, path: str = DB_PATH):
                 expires_at      TEXT,
                 used_at         TEXT
             );
+            CREATE TABLE IF NOT EXISTS ai_usage (
+                channel_id TEXT NOT NULL,
+                day        TEXT NOT NULL,
+                n          INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (channel_id, day)
+            );
             """
         )
 
@@ -145,3 +151,16 @@ def invite_usable(inv) -> bool:
 def use_invite(token):
     with _conn() as c:
         c.execute("UPDATE invites SET used_at=? WHERE token=?", (_now().isoformat(), token))
+
+
+# ---------- AI usage (daily cap for self-serve creators) ----------
+def ai_used(channel_id, day):
+    with _conn() as c:
+        r = c.execute("SELECT n FROM ai_usage WHERE channel_id=? AND day=?", (channel_id, day)).fetchone()
+        return r["n"] if r else 0
+
+
+def ai_add(channel_id, day):
+    with _conn() as c:
+        c.execute("INSERT INTO ai_usage (channel_id, day, n) VALUES (?,?,1) "
+                  "ON CONFLICT(channel_id, day) DO UPDATE SET n = n + 1", (channel_id, day))

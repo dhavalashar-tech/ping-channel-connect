@@ -4,16 +4,20 @@ Team adds a channel ID + owner email -> tool creates a private invite link ->
 owner opens it, signs in with Google and allows read-only access ->
 tool checks the approved channel matches -> team sees the channel's data.
 
-Three entry points, decided by the URL:
-  /?invite=TOKEN          owner landing page
-  /?code=...&state=TOKEN  Google redirect back (owner)
+Entry points, decided by the URL:
+  /?connect               public page: any creator connects their own channel (no invite needed)
+  /?invite=TOKEN          owner landing page for a team invite
+  /?code=...&state=...    Google redirect back (state 'self.*' = self sign-up, otherwise an invite token)
   /                       team dashboard (password protected)
+A creator who signed in sees only their own channel(s), with the full dashboard and PDF.
 """
 import datetime as dt
 import json
 import hmac
 import re
+import secrets
 import smtplib
+import time
 import urllib.parse
 from email.message import EmailMessage
 
@@ -61,6 +65,42 @@ def auth_url_for_invite(inv):
 
 def invite_link(token):
     return f"{BASE_URL}/?invite={token}"
+
+
+CONNECT_URL = f"{BASE_URL}/?connect"
+
+
+def _sig(msg):
+    return hmac.new(CFG["TOKEN_ENCRYPTION_KEY"].encode(), msg.encode(), "sha256").hexdigest()[:32]
+
+
+def signup_state():
+    """Signed, short-lived OAuth state for self sign-ups (no database row needed)."""
+    nonce, ts = secrets.token_urlsafe(9), str(int(time.time()))
+    return f"self.{nonce}.{ts}.{_sig(nonce + '.' + ts)}"
+
+
+def signup_state_ok(state, max_age=3600):
+    try:
+        _, nonce, ts, sig = state.split(".")
+        return hmac.compare_digest(sig, _sig(nonce + "." + ts)) and 0 <= time.time() - int(ts) < max_age
+    except Exception:
+        return False
+
+
+def signup_auth_url():
+    return go.build_auth_url(CLIENT_ID, REDIRECT_URI, signup_state(), go.scopes_for(False))
+
+
+def ai_gate(channel_id):
+    """Self-serve creators get a daily number of AI analyses per channel; the team is unlimited."""
+    if not st.session_state.get("creator") or st.session_state.get("authed"):
+        return
+    limit = int(CFG.get("CREATOR_AI_DAILY_LIMIT", 6))
+    day = dt.date.today().isoformat()
+    if db.ai_used(channel_id, day) >= limit:
+        raise ValueError(f"today's limit of {limit} AI analyses for this channel is used up - it resets tomorrow")
+    db.ai_add(channel_id, day)
 
 
 def invite_email(channel_id, link):
@@ -204,6 +244,118 @@ def handle_callback(qp):
         st.info("Revenue access was not shared. Ping Network will see views and audience data only.")
 
 
+# ------------------------------------------------------------------ creators (self-serve)
+def connect_page():
+    theme.topbar("Free for creators")
+    st.markdown("# Your channel's brand-ready media kit, free")
+    theme.hero("Connect once, get your real numbers in a pitch-ready PDF",
+               "See who actually watches you - age, gender, cities and countries - plus watch time, traffic, "
+               "your best content, what viewers say in the comments, and a media kit you can send to brands.", "🚀")
+    theme.steps([("1 · Continue with Google", "Use the Google account that owns your YouTube channel."),
+                 ("2 · Pick your channel", "If you manage several channels, choose the one you want."),
+                 ("3 · Tick all boxes & Allow", "Your dashboard opens straight away.")])
+    st.markdown(
+        """
+**Read-only.** Channel Connect can only *view* your analytics. It can't upload, edit, delete, comment or change
+anything on your channel.
+
+**Who sees your data:** you, and Ping Network's team (so we can help you with brand deals). We don't sell it or
+share it with anyone else.
+
+**Leave any time:** disconnect from your dashboard, or remove access at
+[myaccount.google.com/permissions](https://myaccount.google.com/permissions).
+"""
+    )
+    st.link_button("Continue with Google", signup_auth_url(), type="primary")
+    st.caption("Already connected? Click the same button to sign back in.")
+
+
+def self_callback(qp):
+    theme.topbar("Connecting your channel")
+    if not signup_state_ok(qp.get("state", "")):
+        st.error("This sign-in link has expired. Please start again.")
+        st.link_button("Start again", CONNECT_URL)
+        return
+    if "error" in qp:
+        st.warning("Access was not granted. If this was a mistake, you can try again.")
+        st.link_button("Try again", signup_auth_url(), type="primary")
+        return
+    try:
+        tok = go.exchange_code(qp.get("code", ""), CLIENT_ID, CLIENT_SECRET, REDIRECT_URI)
+    except Exception as e:
+        st.error(f"Google sign-in could not be completed ({e}). Please try again.")
+        st.link_button("Try again", signup_auth_url(), type="primary")
+        return
+    granted = tok.get("scope", "").split()
+    if [x for x in go.REQUIRED_SCOPES if x not in granted] or not tok.get("refresh_token"):
+        if tok.get("refresh_token"):
+            go.revoke(tok["refresh_token"])
+        st.error("Some permissions were not ticked. Please try again and tick **all** the boxes on Google's screen.")
+        st.link_button("Try again", signup_auth_url(), type="primary")
+        return
+    creds = go.make_credentials(tok["refresh_token"], CLIENT_ID, CLIENT_SECRET, granted, tok.get("access_token"))
+    try:
+        channels = yd.my_channels(creds)
+    except HttpError as e:
+        st.error(f"Could not read your channel from YouTube: {e}")
+        return
+    if not channels:
+        go.revoke(tok["refresh_token"])
+        st.error("This Google account has no YouTube channel. Please try again and pick the account (or brand "
+                 "account) that owns your channel.")
+        st.link_button("Try again", signup_auth_url(), type="primary")
+        return
+    email = go.email_from_id_token(tok.get("id_token", "")) or ""
+    ids = []
+    for ch in channels:
+        cid = ch["id"]
+        if not db.get_channel(cid):                 # keep team-added details if the channel already exists
+            db.upsert_channel(cid, email, "Self sign-up", "")
+        sn = ch["snippet"]
+        db.mark_connected(cid, sn["title"], sn.get("thumbnails", {}).get("default", {}).get("url"), granted, email,
+                          db.encrypt(tok["refresh_token"]))
+        ids.append(cid)
+    load_all.clear()
+    st.session_state.creator = {"email": email, "channels": ids}
+    st.query_params.clear()
+    st.rerun()
+
+
+def creator_app():
+    me = st.session_state.creator
+    rows = [r for r in (db.get_channel(c) for c in me["channels"]) if r and r["status"] == "connected"]
+    theme.topbar(me.get("email") or "Creator")
+    if not rows:
+        st.warning("Your channel isn't connected any more. Connect it again to see your dashboard.")
+        st.session_state.pop("creator", None)
+        st.link_button("Connect again", CONNECT_URL, type="primary")
+        return
+    labels = {r["channel_title"] or r["channel_id"]: r for r in rows}
+    left, right = st.columns([3, 1])
+    row = labels[left.selectbox("Your channel", list(labels))] if len(labels) > 1 else rows[0]
+    if right.button("Sign out"):
+        st.session_state.pop("creator", None)
+        st.query_params["connect"] = ""
+        st.rerun()
+    st.caption("Read-only. Ping Network's team can also see this data to help you with brand deals.")
+    dashboard(row)
+    st.divider()
+    with st.expander("Disconnect my channel"):
+        st.write("Removes Channel Connect's access to your channel and deletes your data from this tool. "
+                 "You can connect again any time.")
+        if st.button("Disconnect and delete my data", type="secondary"):
+            if row.get("refresh_token_enc"):
+                go.revoke(db.decrypt(row["refresh_token_enc"]))
+            db.delete_channel(row["channel_id"])
+            load_all.clear()
+            pdf_for.clear()
+            me["channels"] = [c for c in me["channels"] if c != row["channel_id"]]
+            if not me["channels"]:
+                st.session_state.pop("creator", None)
+                st.query_params["connect"] = ""
+            st.rerun()
+
+
 # ------------------------------------------------------------------ team side
 def team_login():
     if st.session_state.get("authed"):
@@ -213,6 +365,7 @@ def team_login():
                "Real YouTube Analytics for brand pitches — audience age, gender & cities, watch time, "
                "traffic, revenue and AI comment insights, in one PDF.", "📊")
     pw = st.text_input("Team password", type="password")
+    st.caption(f"Are you a creator? [Connect your channel here →]({CONNECT_URL})")
     if pw:
         if hmac.compare_digest(pw, CFG["TEAM_PASSWORD"]):
             st.session_state.authed = True
@@ -348,6 +501,7 @@ def decode_recent(channel_id, day):
     if df.empty:
         raise ValueError("No uploads found.")
     row = db.get_channel(channel_id)
+    ai_gate(channel_id)
     return recent.decode(creds_for(row), channel_id, row.get("channel_title") or channel_id, df,
                          CFG["ANTHROPIC_API_KEY"], CFG.get("ANTHROPIC_MODEL"), CFG.get("YOUTUBE_API_KEY"))
 
@@ -369,6 +523,7 @@ def load_lifetime(channel_id, week):
 def usp_for(channel_id, week):
     life, info = load_lifetime(channel_id, week)
     title = (info or {}).get("snippet", {}).get("title", channel_id)
+    ai_gate(channel_id)
     return usp.analyse(title, (info or {}).get("statistics", {}), life,
                        CFG["ANTHROPIC_API_KEY"], CFG.get("ANTHROPIC_MODEL"))
 
@@ -413,6 +568,7 @@ def voice_for(channel_id, start, end, fmt="All"):
         raise ValueError(f"No viewer comments to read on {label}. Reason: {detail}.")
     title = (data["info"] or {}).get("snippet", {}).get("title", channel_id)
     ctx = f"{title} — {label} only" if fmt != "All" else title
+    ai_gate(channel_id)
     result = voice.analyse(comments, ctx, CFG["ANTHROPIC_API_KEY"], CFG.get("ANTHROPIC_MODEL"))
     result["stats"]["skipped_videos"] = sum(problems.values())
     return result
@@ -820,6 +976,7 @@ def dashboard(row):
         if mode == "pitch":
             c1, c2 = st.columns(2)
             contact_email = c1.text_input("Contact email on the last page", key=f"cemail::{cid}",
+                                          value=(st.session_state.get("creator") or {}).get("email", ""),
                                           placeholder="you@pingnetwork.in")
             booking_link = c2.text_input("Booking link (optional)", key=f"cbook::{cid}",
                                          placeholder="e.g. calendly.com/ping")
@@ -1011,6 +1168,7 @@ def team_app():
         return
     st.sidebar.text_input("Your name", key="me", help="Saved as 'Added by' on channels you add")
     theme.topbar("Team workspace")
+    st.caption(f"Public link for creators to connect on their own: {CONNECT_URL}")
     tab1, tab2 = st.tabs(["Channels", "Add channel"])
     with tab1:
         channels_tab()
@@ -1021,8 +1179,15 @@ def team_app():
 # ------------------------------------------------------------------ router
 qp = st.query_params
 if "state" in qp and ("code" in qp or "error" in qp):
-    handle_callback(qp)
+    if qp.get("state", "").startswith("self."):
+        self_callback(qp)
+    else:
+        handle_callback(qp)
 elif "invite" in qp:
     owner_page(qp["invite"])
+elif st.session_state.get("creator"):
+    creator_app()
+elif "connect" in qp:
+    connect_page()
 else:
     team_app()
