@@ -302,6 +302,7 @@ def _voice(pdf, v, label="", pitch=False):
 
 SECTION_KEYS = {
     "Performance in this period": ["totals"],
+    "Engaged views & loyalty": ["engaged", "subs_split"],
     "Revenue": ["revenue", "revenue_daily"],
     "Daily trends": ["daily"],
     "12-month trend": ["yearly"],
@@ -487,6 +488,51 @@ def _yearly_chart(y):
     return buf
 
 
+def loyalty(data):
+    """Engaged views and subscriber vs non-subscriber split, as plain numbers (empty dict if unavailable)."""
+    out = {}
+    e = data.get("engaged")
+    if e is not None and not e.empty and "engagedViews" in e and e["views"].iloc[0] > 0:
+        out["engaged"] = float(e["engagedViews"].iloc[0])
+        out["engaged_rate"] = out["engaged"] / float(e["views"].iloc[0])
+    ss = data.get("subs_split")
+    if ss is not None and not ss.empty and "subscribedStatus" in ss:
+        st = ss.set_index(ss["subscribedStatus"].astype(str).str.upper())
+        if "SUBSCRIBED" in st.index and st["views"].sum() > 0:
+            sub = st.loc["SUBSCRIBED"]
+            non = st.loc["UNSUBSCRIBED"] if "UNSUBSCRIBED" in st.index else None
+            out["sub_views"] = float(sub["views"]) / float(st["views"].sum())
+            out["sub_watch"] = float(sub["estimatedMinutesWatched"]) / max(float(st["estimatedMinutesWatched"].sum()), 1)
+            out["sub_avd"] = float(sub["averageViewDuration"])
+            out["non_avd"] = float(non["averageViewDuration"]) if non is not None else 0
+    return out
+
+
+def _loyalty(pdf, data):
+    lo = loyalty(data)
+    if not lo:
+        return
+    _section(pdf, "Engaged views & audience loyalty")
+    tiles = []
+    if "engaged" in lo:
+        tiles += [("Engaged views", _n(lo["engaged"])), ("Engaged share of views", f"{lo['engaged_rate']:.0%}")]
+    if "sub_views" in lo:
+        tiles += [("Views from subscribers", f"{lo['sub_views']:.0%}"),
+                  ("Watch time from subs", f"{lo['sub_watch']:.0%}")]
+    _tiles(pdf, tiles, per_row=min(4, len(tiles)))
+    pdf.set_font("Noto", size=8.5)
+    pdf.set_text_color(30, 30, 30)
+    if "sub_views" in lo:
+        pdf.multi_cell(0, 4.6, f"Subscribers watch {_dur(lo['sub_avd'])} per view on average, other viewers "
+                               f"{_dur(lo['non_avd'])}. {1 - lo['sub_views']:.0%} of views come from people who "
+                               "don't subscribe yet - the channel's reach beyond its loyal base.",
+                       new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Noto", size=7.5)
+    pdf.set_text_color(*GREY)
+    pdf.multi_cell(0, 4, "Engaged views = views that continued past the first few seconds, as counted by YouTube.",
+                   new_x="LMARGIN", new_y="NEXT")
+
+
 def summary_points(data, start, end, voice=None, pitch=False):
     """Plain-language summary built only from the report's own numbers: (tiles, bullets)."""
     tiles, pts = [], []
@@ -508,6 +554,15 @@ def summary_points(data, start, end, voice=None, pitch=False):
                              f"{net:+,} net subscribers. Viewers watch {_dur(r['averageViewDuration'])} per view on average."))
         pts.append(("Engagement", f"{eng:.2f}% of views led to a like, comment or share "
                                   f"({_n(max(r['likes'], 0))} likes, {_n(r['comments'])} comments, {_n(r['shares'])} shares)."))
+    lo = loyalty(data)
+    if lo:
+        bits = []
+        if "engaged" in lo:
+            bits.append(f"{lo['engaged_rate']:.0%} of views were engaged views (watched past the first few seconds)")
+        if "sub_views" in lo:
+            bits.append(f"subscribers bring {lo['sub_views']:.0%} of views and {lo['sub_watch']:.0%} of watch time")
+        txt = "; ".join(bits)
+        pts.append(("Loyalty", txt[:1].upper() + txt[1:] + "."))
 
     tr = data.get("traffic")
     if tr is not None and not tr.empty:
@@ -793,6 +848,7 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None, sections
             ("Comments", _n(r["comments"])),
             ("Shares", _n(r["shares"])),
         ])
+    _loyalty(pdf, data)
 
     rev = data.get("revenue")
     if rev is not None and not rev.empty:

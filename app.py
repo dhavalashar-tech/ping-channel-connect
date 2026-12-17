@@ -457,6 +457,9 @@ def load_all(channel_id, start, end):
     out["info"] = info
     safe("totals", lambda: yd.run_report(
         creds, s, e, "views,estimatedMinutesWatched,averageViewDuration,subscribersGained,subscribersLost,likes,comments,shares"))
+    safe("engaged", lambda: yd.run_report(creds, s, e, "views,engagedViews"))
+    safe("subs_split", lambda: yd.run_report(
+        creds, s, e, "views,estimatedMinutesWatched,averageViewDuration", dimensions="subscribedStatus"))
     safe("daily", lambda: yd.run_report(
         creds, s, e, "views,estimatedMinutesWatched,subscribersGained,subscribersLost", dimensions="day", sort="day"))
     safe("videos", lambda: yd.run_report(
@@ -589,7 +592,8 @@ def voice_key(channel_id, start, end):
     return f"voice::{channel_id}::{start}::{end}"
 
 
-PDF_SECTIONS = ["Summary", "Channel at a glance", "Creator USP (lifetime)", "Performance in this period", "Revenue", "Daily trends",
+PDF_SECTIONS = ["Summary", "Channel at a glance", "Creator USP (lifetime)", "Performance in this period",
+                "Engaged views & loyalty", "Revenue", "Daily trends",
                 "12-month trend", "Traffic sources", "Top countries", "Top cities", "Audience age & gender",
                 "Shorts vs long-form", "Last 10 uploads", "Audience Voice"]
 PDF_DEFAULT = [x for x in PDF_SECTIONS if x != "Revenue"]   # creator earnings are usually not for brands
@@ -914,6 +918,27 @@ def recent_section(row):
     st.caption(f"From {dec.get('comments_read', 0)} top comments across these uploads; percentages are approximate.")
 
 
+def loyalty_section(data, errors):
+    lo = report.loyalty(data)
+    if not lo:
+        if "engaged" in errors or "subs_split" in errors:
+            st.caption(f"Engaged views / subscriber split not available: "
+                       f"{errors.get('engaged') or errors.get('subs_split')}")
+        return
+    theme.section("Engaged views & loyalty", "🔁", "Real viewing, and how much comes from subscribers")
+    cols = st.columns(4)
+    if "engaged" in lo:
+        cols[0].metric("Engaged views", fmt_int(lo["engaged"]), f"{lo['engaged_rate']:.0%} of all views",
+                       delta_color="off")
+    if "sub_views" in lo:
+        cols[1].metric("Views from subscribers", f"{lo['sub_views']:.0%}")
+        cols[2].metric("Watch time from subscribers", f"{lo['sub_watch']:.0%}")
+        cols[3].metric("Avg view: subscribers vs others", f"{fmt_secs(lo['sub_avd'])} vs {fmt_secs(lo['non_avd'])}")
+    st.caption("Engaged views = views that continued past the first few seconds (YouTube's own count). "
+               "YouTube Studio's 'new / casual / regular viewers' split isn't available through YouTube's API, "
+               "so subscribers vs non-subscribers is shown as the loyal-vs-new audience view.")
+
+
 def formats_section(data):
     theme.section("Shorts vs long-form", "🎬", "Which format brings the views")
     fm = data.get("formats")
@@ -1051,6 +1076,8 @@ def dashboard(row):
         cols[3].metric("Net subscribers", fmt_int(r["subscribersGained"] - r["subscribersLost"]))
         cols[4].metric("Likes", fmt_int(r["likes"]))
         cols[5].metric("Shares", fmt_int(r["shares"]))
+
+    loyalty_section(data, errors)
 
     rev = data.get("revenue")
     if rev is not None and not rev.empty:
