@@ -28,6 +28,7 @@ from googleapiclient.errors import HttpError
 
 import db
 import recent
+import reach
 import report
 import studio_import
 import theme
@@ -493,6 +494,18 @@ def load_all(channel_id, start, end):
     return out, errors
 
 
+@st.cache_data(ttl=6 * 3600, show_spinner="Fetching impressions and click-through rate…")
+def load_reach(channel_id, start, end):
+    """(per-video DataFrame with titles, status)."""
+    creds = creds_for(db.get_channel(channel_id))
+    df, status = reach.fetch(creds, start, end)
+    if df is not None and not df.empty:
+        top = df.head(50)
+        det = yd.video_details(creds, top["video"].tolist())
+        df = top.assign(title=top["video"].map(lambda v: det.get(v, {}).get("title", v)))
+    return df, status
+
+
 @st.cache_data(ttl=3 * 3600, show_spinner="Fetching the last 10 uploads…")
 def load_recent(channel_id, day):
     """day (today's date) is in the cache key so the list refreshes daily."""
@@ -594,7 +607,8 @@ def voice_key(channel_id, start, end):
 
 
 PDF_SECTIONS = ["Summary", "Channel at a glance", "Creator USP (lifetime)", "Performance in this period",
-                "Engaged views & loyalty", "New, casual & regular viewers", "Revenue", "Daily trends",
+                "Engaged views & loyalty", "New, casual & regular viewers", "Impressions & click-through rate",
+                "Revenue", "Daily trends",
                 "12-month trend", "Traffic sources", "Top countries", "Top cities", "Audience age & gender",
                 "Shorts vs long-form", "Last 10 uploads", "Audience Voice"]
 PDF_DEFAULT = [x for x in PDF_SECTIONS if x != "Revenue"]   # creator earnings are usually not for brands
@@ -627,6 +641,13 @@ def pdf_for(channel_id, start, end, voice_json="", sections=tuple(PDF_DEFAULT), 
             pass
     if studio_json:
         data["studio_viewers"] = json.loads(studio_json)
+    if "Impressions & click-through rate" in sections:
+        try:
+            rdf, _ = load_reach(channel_id, start, end)
+            if rdf is not None and not rdf.empty:
+                data["reach"] = rdf
+        except Exception:
+            pass
     v = json.loads(voice_json) if voice_json and "Audience Voice" in sections else None
     return report.build_pdf(data, start, end, voice=v or None, sections=list(sections),
                             prepared_for=prepared_for.strip(), mode=mode,
@@ -942,6 +963,42 @@ def loyalty_section(data, errors):
                "so subscribers vs non-subscribers is shown as the loyal-vs-new audience view.")
 
 
+def reach_section(row, rng):
+    theme.section("Impressions & click-through rate", "👁️",
+                  "How often YouTube showed the videos, and how often people clicked")
+    try:
+        df, status = load_reach(row["channel_id"], rng[0], rng[1])
+    except Exception as e:
+        st.caption(f"Impressions not available: {e}")
+        return
+    if status == "started":
+        load_reach.clear()
+        st.info("Impressions reporting is now switched on for this channel. YouTube creates the first daily files "
+                "within about 1–2 days; after that they appear here and in the PDF automatically.")
+        return
+    if status == "waiting":
+        load_reach.clear()
+        st.info("Waiting for YouTube's first impressions files for this channel (usually 1–2 days after switching on). "
+                "Check back tomorrow.")
+        return
+    if df is None or df.empty:
+        st.caption(f"Impressions not available: {status}")
+        return
+    t = reach.totals(df)
+    c = st.columns(3)
+    c[0].metric("Impressions", fmt_int(t["impressions"]))
+    c[1].metric("Click-through rate", f"{t['ctr']:.1f}%")
+    best = df[df["impressions"] >= max(1000, df["impressions"].quantile(0.5))]
+    if not best.empty:
+        b = best.loc[best["ctr"].idxmax()]
+        c[2].metric("Best click-through", f"{b['ctr']:.1f}%", str(b["title"])[:40], delta_color="off")
+    st.dataframe(pd.DataFrame({"Video": df["title"], "Impressions": df["impressions"].round(0).astype(int),
+                               "CTR": df["ctr"].map("{:.1f}%".format)}).head(25),
+                 hide_index=True, width="stretch")
+    st.caption("Impressions = times a video's thumbnail was shown on YouTube (over 1 second, at least half visible). "
+               "CTR = share of those that were clicked. Covers the date range above, from YouTube's daily reach reports.")
+
+
 def viewer_mix_section(row):
     cid = row["channel_id"]
     theme.section("New, casual & regular viewers", "👥", "From a YouTube Studio export - YouTube's API doesn't share this")
@@ -1141,6 +1198,7 @@ def dashboard(row):
 
     loyalty_section(data, errors)
     viewer_mix_section(row)
+    reach_section(row, rng)
 
     rev = data.get("revenue")
     if rev is not None and not rev.empty:

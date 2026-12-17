@@ -145,3 +145,11 @@ Any creator can connect their own channel without an invite:
    `CREATOR_AI_DAILY_LIMIT` in Secrets (default 6). The team is not capped. Usage is in the `ai_usage` table.
 
 Every self sign-up uses one of the unverified app's 100 lifetime Google user seats until the app is verified.
+
+## Impressions & click-through rate (`reach.py`)
+
+Thumbnail impressions and CTR come from the **YouTube Reporting API** (report type `channel_reach_basic_a1`).
+Enable **YouTube Reporting API** in the Google Cloud project (same project as the OAuth client). The first time a
+channel's dashboard is opened, the tool creates the reach-report job for that channel; YouTube then writes one file
+per day (first files usually within 1-2 days). The tool downloads and sums them for the selected date range.
+The live Analytics API is tried first in case it supports `videoThumbnailImpressions` for the project.

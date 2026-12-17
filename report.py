@@ -304,6 +304,7 @@ SECTION_KEYS = {
     "Performance in this period": ["totals"],
     "Engaged views & loyalty": ["engaged", "subs_split"],
     "New, casual & regular viewers": ["studio_viewers"],
+    "Impressions & click-through rate": ["reach"],
     "Revenue": ["revenue", "revenue_daily"],
     "Daily trends": ["daily"],
     "12-month trend": ["yearly"],
@@ -509,6 +510,27 @@ def loyalty(data):
     return out
 
 
+def _reach(pdf, data):
+    import reach as _r
+    df = data.get("reach")
+    t = _r.totals(df)
+    if not t:
+        return
+    if pdf.get_y() > 200:
+        pdf.add_page()
+    _section(pdf, "Impressions & click-through rate")
+    _tiles(pdf, [("Thumbnail impressions", _n(t["impressions"])), ("Click-through rate", f"{t['ctr']:.1f}%"),
+                 ("Videos shown", _n(len(df)))])
+    full = pdf.w - pdf.l_margin - pdf.r_margin
+    _table(pdf, ["Video", "Impressions", "CTR"],
+           [[r["title"], _n(r["impressions"]), f"{r['ctr']:.1f}%"] for _, r in df.head(10).iterrows()],
+           [full * .66, full * .19, full * .15], ["L", "R", "R"])
+    pdf.set_font("Noto", size=7.5)
+    pdf.set_text_color(*GREY)
+    pdf.multi_cell(0, 4, "Impressions = times YouTube showed a video's thumbnail (over 1 second, at least half visible). "
+                         "CTR = share of impressions that turned into a view.", new_x="LMARGIN", new_y="NEXT")
+
+
 def _viewer_mix(pdf, data):
     import studio_import
     sm = studio_import.summary(data.get("studio_viewers") or {})
@@ -602,6 +624,12 @@ def summary_points(data, start, end, voice=None, pitch=False):
             bits.append(f"subscribers bring {lo['sub_views']:.0%} of views and {lo['sub_watch']:.0%} of watch time")
         txt = "; ".join(bits)
         pts.append(("Loyalty", txt[:1].upper() + txt[1:] + "."))
+    if data.get("reach") is not None:
+        import reach as _r
+        rt = _r.totals(data["reach"])
+        if rt:
+            pts.append(("Impressions", f"YouTube showed the videos {_n(rt['impressions'])} times; "
+                                 f"{rt['ctr']:.1f}% of those impressions turned into a view."))
     if data.get("studio_viewers"):
         import studio_import
         sm = studio_import.summary(data["studio_viewers"])
@@ -895,6 +923,7 @@ def build_pdf(data, start, end, prepared_by="Ping Network", voice=None, sections
         ])
     _loyalty(pdf, data)
     _viewer_mix(pdf, data)
+    _reach(pdf, data)
 
     rev = data.get("revenue")
     if rev is not None and not rev.empty:
